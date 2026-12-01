@@ -9,6 +9,10 @@
  * - `Ctrl+Alt+Enter`: Hard-abort any running bash command + agent run and
  *   immediately send the first queued message (or editor text).
  *
+ * - `Ctrl+Enter` after an aborted run (with an empty editor): immediately sends
+ *   `"continue"` (with a subtle `↳ Ctrl+Enter or /c to continue` hint).
+ * - `/c [note]` / `/continue [note]`: sends `"continue"` (or `"continue: <note>"`).
+ *
  * Also displays a subtle hint right above the editor whenever messages are
  * queued: `↳ Ctrl+Enter to send first queued (bg cmd) · Ctrl+Alt+Enter to abort & send`.
  *
@@ -39,6 +43,7 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 	let requeueFollowUps: string[] = [];
 	let latestCtx: ExtensionContext | null = null;
 	let widgetRegistered = false;
+	let lastRunAborted = false;
 
 	function ensureHintWidget(ctx: ExtensionContext) {
 		latestCtx = ctx;
@@ -49,13 +54,18 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 			(_tui, theme) => ({
 				invalidate() {},
 				render(): string[] {
-					if (!latestCtx?.hasPendingMessages()) return [];
-					return [
-						theme.fg(
-							"dim",
-							" ↳ Ctrl+Enter to send first queued (bg running cmd) · Ctrl+Alt+Enter to kill & send",
-						),
-					];
+					if (latestCtx?.hasPendingMessages()) {
+						return [
+							theme.fg(
+								"dim",
+								" ↳ Ctrl+Enter to send first queued (bg running cmd) · Ctrl+Alt+Enter to kill & send",
+							),
+						];
+					}
+					if (lastRunAborted && latestCtx?.isIdle() && !latestCtx.ui.getEditorText().trim()) {
+						return [theme.fg("dim", " ↳ Ctrl+Enter or /c to continue")];
+					}
+					return [];
 				},
 			}),
 			{ placement: "aboveEditor" },
@@ -68,6 +78,7 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 		queuedFollowUps = [];
 		requeueSteers = [];
 		requeueFollowUps = [];
+		lastRunAborted = false;
 		if (ctx?.hasUI) {
 			ctx.ui.setStatus("interrupt-send", undefined);
 		}
@@ -87,10 +98,18 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 		if (!ctx.hasUI) return;
 		ensureHintWidget(ctx);
 
-		// When idle, behave like normal submit for whatever is in the editor.
+		// When idle, behave like normal submit for whatever is in the editor —
+		// or send "continue" if the last run was aborted and the editor is empty.
 		if (ctx.isIdle()) {
 			const text = ctx.ui.getEditorText().trim();
-			if (!text) return;
+			if (!text) {
+				if (lastRunAborted) {
+					lastRunAborted = false;
+					pi.sendUserMessage("continue");
+				}
+				return;
+			}
+			lastRunAborted = false;
 			ctx.ui.setEditorText("");
 			pi.sendUserMessage(text, { expandPromptTemplates: true });
 			return;
@@ -210,6 +229,7 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_start", (_event, ctx) => {
 		ensureHintWidget(ctx);
+		lastRunAborted = false;
 		if (requeueSteers.length > 0 || requeueFollowUps.length > 0) {
 			const steers = requeueSteers.splice(0);
 			const followUps = requeueFollowUps.splice(0);
@@ -222,12 +242,14 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("agent_settled", (_event, ctx) => {
+	pi.on("agent_settled", (event, ctx) => {
 		latestCtx = ctx;
 		if (pendingPrompt) {
+			lastRunAborted = false;
 			flushPending(ctx);
 			return;
 		}
+		lastRunAborted = Boolean((event as { aborted?: boolean }).aborted);
 		if (!ctx.hasPendingMessages()) {
 			queuedSteers = [];
 			queuedFollowUps = [];
@@ -258,5 +280,26 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 	pi.registerShortcut("ctrl+alt+enter", {
 		description: "Abort (kill) running cmd, interrupt run, and send first queued message (or editor text)",
 		handler: async (ctx) => interruptAndSend(ctx, "abort"),
+	});
+
+	const handleContinueCommand = async (args: string, ctx: ExtensionContext) => {
+		const note = args.trim();
+		const prompt = note ? `continue: ${note}` : "continue";
+		lastRunAborted = false;
+		if (ctx.isIdle()) {
+			pi.sendUserMessage(prompt, { expandPromptTemplates: true });
+		} else {
+			pi.sendUserMessage(prompt, { deliverAs: "steer", expandPromptTemplates: true });
+		}
+	};
+
+	pi.registerCommand("c", {
+		description: 'Send "continue" (or "continue: <note>") — handy after aborting a turn',
+		handler: handleContinueCommand,
+	});
+
+	pi.registerCommand("continue", {
+		description: 'Send "continue" (or "continue: <note>") — handy after aborting a turn',
+		handler: handleContinueCommand,
 	});
 }

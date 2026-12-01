@@ -289,6 +289,101 @@ function formatPwdShort(cwd: string): string {
   return rel === "" ? "~" : `~${path.sep}${rel}`;
 }
 
+const THINKING_COLOR: Readonly<Record<string, string>> = {
+  off: "thinkingOff",
+  minimal: "thinkingMinimal",
+  low: "thinkingLow",
+  medium: "thinkingMedium",
+  high: "thinkingHigh",
+  xhigh: "thinkingXhigh",
+  max: "thinkingMax",
+};
+
+function formatModelRightStyled(
+  theme: Theme,
+  provider: string | undefined,
+  modelId: string,
+  thinkingLevel: string | undefined,
+  showProvider: boolean,
+  narrow: boolean,
+): string {
+  const pieces: string[] = [];
+  if (showProvider && provider) {
+    pieces.push(theme.fg("muted", `(${provider})`));
+  }
+  pieces.push(theme.bold(theme.fg("accent", modelId)));
+  if (thinkingLevel) {
+    const color = (THINKING_COLOR[thinkingLevel] ?? "muted") as Parameters<Theme["fg"]>[0];
+    const label = narrow
+      ? thinkingLevel === "off"
+        ? "off"
+        : thinkingLevel.slice(0, 3)
+      : thinkingLevel === "off"
+        ? "thinking off"
+        : thinkingLevel;
+    pieces.push(theme.fg("dim", "•"));
+    pieces.push(theme.fg(color, label));
+  }
+  return pieces.join(" ");
+}
+
+function formatStatsLeftStyled(
+  theme: Theme,
+  stats: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    cost: number;
+    latestCacheHitRate?: number;
+    contextPercent: number | null;
+    contextWindow: number;
+    usingSubscription: boolean;
+  },
+  narrow: boolean,
+): string {
+  const parts: string[] = [];
+  if (!narrow) {
+    if (stats.input) parts.push(theme.fg("syntaxFunction", `↑${formatTokensCompact(stats.input)}`));
+    if (stats.output) parts.push(theme.fg("syntaxKeyword", `↓${formatTokensCompact(stats.output)}`));
+    if (stats.cacheRead) parts.push(theme.fg("accent", `R${formatTokensCompact(stats.cacheRead)}`));
+    if (stats.cacheWrite) parts.push(theme.fg("warning", `W${formatTokensCompact(stats.cacheWrite)}`));
+    if ((stats.cacheRead > 0 || stats.cacheWrite > 0) && stats.latestCacheHitRate !== undefined) {
+      const chTone =
+        stats.latestCacheHitRate >= 80
+          ? "success"
+          : stats.latestCacheHitRate >= 50
+            ? "warning"
+            : "muted";
+      parts.push(theme.fg(chTone, `CH${stats.latestCacheHitRate.toFixed(1)}%`));
+    }
+  }
+
+  if (stats.cost > 0 || stats.usingSubscription) {
+    const amount = theme.fg("syntaxNumber", `$${stats.cost.toFixed(narrow ? 2 : 3)}`);
+    const sub = !narrow && stats.usingSubscription ? theme.fg("dim", " (sub)") : "";
+    parts.push(`${amount}${sub}`);
+  }
+
+  const ctxLabel =
+    stats.contextPercent !== null
+      ? narrow
+        ? `${Math.round(stats.contextPercent)}%/${formatTokensCompact(stats.contextWindow)}`
+        : `${stats.contextPercent.toFixed(1)}%/${formatTokensCompact(stats.contextWindow)}`
+      : `?/${formatTokensCompact(stats.contextWindow)}`;
+  const ctxColor =
+    stats.contextPercent === null
+      ? "muted"
+      : stats.contextPercent > 85
+        ? "error"
+        : stats.contextPercent > 65
+          ? "warning"
+          : "success";
+  parts.push(theme.fg(ctxColor, ctxLabel));
+
+  return parts.join(" ");
+}
+
 function alignRow(left: string, right: string, width: number, dimEllipsis: string): string {
   const minGap = 2;
   const leftW = visibleWidth(left);
@@ -348,32 +443,33 @@ export default function optchatSession(pi: ExtensionAPI) {
             .filter(([k]) => k !== "optchat" && k !== "optchat.role" && k !== "optchat-compact");
           const runningCmds = footerData.getExtensionStatuses().get("running-commands")?.trim();
 
-          // Row 1: pwd (branch) • session name • N command(s)
-          let pwd = formatPwdShort(ctx.cwd);
+          // Row 1: pwd (branch) • session name • N command(s) | (provider) model • thinking
+          const pwd = formatPwdShort(ctx.cwd);
           const branch = footerData.getGitBranch();
           const sessionName = pi.getSessionName()?.trim();
-          if (branch) pwd = `${pwd} (${branch})`;
-          if (sessionName) pwd = `${pwd} • ${sessionName}`;
-          let row1Left = theme.fg("dim", pwd);
+          let row1Left = theme.fg("muted", pwd);
+          if (branch) {
+            row1Left += ` ${theme.fg("syntaxKeyword", `(${branch})`)}`;
+          }
+          if (sessionName) {
+            row1Left += `${theme.fg("dim", " • ")}${theme.fg("text", sessionName)}`;
+          }
           if (runningCmds) {
             row1Left += `${theme.fg("dim", " • ")}${runningCmds}`;
           }
 
           const model = ctx.model;
           const modelId = model?.id || "no-model";
-          let modelText = modelId;
-          if (model?.reasoning) {
-            const level = pi.getThinkingLevel() || "off";
-            if (narrow) {
-              modelText = level === "off" ? modelId : `${modelId} • ${level.slice(0, 3)}`;
-            } else {
-              modelText = level === "off" ? `${modelId} • thinking off` : `${modelId} • ${level}`;
-            }
-          }
-          if (!narrow && footerData.getAvailableProviderCount() > 1 && model?.provider) {
-            modelText = `(${model.provider}) ${modelText}`;
-          }
-          const row1Right = theme.fg("muted", modelText);
+          const thinkingLevel = model?.reasoning ? pi.getThinkingLevel() || "off" : undefined;
+          const showProvider = !narrow && footerData.getAvailableProviderCount() > 1 && Boolean(model?.provider);
+          const row1Right = formatModelRightStyled(
+            theme,
+            model?.provider,
+            modelId,
+            thinkingLevel,
+            showProvider,
+            narrow,
+          );
 
           // Session token/cost/context stats
           let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
@@ -397,23 +493,30 @@ export default function optchatSession(pi: ExtensionAPI) {
 
           const ctxUsage = ctx.getContextUsage();
           const ctxWindow = ctxUsage?.contextWindow ?? model?.contextWindow ?? 0;
-          const ctxPctVal = ctxUsage?.percent ?? 0;
-          const ctxPctStr = ctxUsage?.percent !== null && ctxUsage?.percent !== undefined
-            ? (narrow ? `${Math.round(ctxPctVal)}%/${formatTokensCompact(ctxWindow)}` : `${ctxPctVal.toFixed(1)}%/${formatTokensCompact(ctxWindow)}`)
-            : `?/${formatTokensCompact(ctxWindow)}`;
-          const coloredCtx = ctxPctVal > 90
-            ? theme.fg("error", ctxPctStr)
-            : ctxPctVal > 70
-              ? theme.fg("warning", ctxPctStr)
-              : theme.fg("dim", ctxPctStr);
+          const ctxPercent = ctxUsage?.percent ?? null;
+          const usingSubscription = Boolean(
+            model && ctx.modelRegistry.isUsingOAuth(model),
+          );
+
+          const sessionStats = {
+            input,
+            output,
+            cacheRead,
+            cacheWrite,
+            cost,
+            latestCacheHitRate,
+            contextPercent: ctxPercent,
+            contextWindow: ctxWindow,
+            usingSubscription,
+          };
 
           let lines: string[];
           if (narrow) {
             // Mobile multi-row layout: each group gets breathing room without aggressive clipping
-            // Row 1: pwd (branch) • session
+            // Row 1: pwd (branch) • session • N command(s)
             // Row 2: cost + ctx% | model • thinking
             // Row 3: mem stats (full width)
-            const compactLeft = cost > 0 ? `${theme.fg("dim", `$${cost.toFixed(2)} `)}${coloredCtx}` : coloredCtx;
+            const compactLeft = formatStatsLeftStyled(theme, sessionStats, true);
             lines = [
               truncateToWidth(row1Left, width, ellipsis),
               alignRow(compactLeft, row1Right, width, ellipsis),
@@ -422,17 +525,7 @@ export default function optchatSession(pi: ExtensionAPI) {
               lines.push(truncateToWidth(formatOptchatFooterStyled(cachedStats, theme, true), width, ellipsis));
             }
           } else {
-            const statsParts: string[] = [];
-            if (input) statsParts.push(`↑${formatTokensCompact(input)}`);
-            if (output) statsParts.push(`↓${formatTokensCompact(output)}`);
-            if (cacheRead) statsParts.push(`R${formatTokensCompact(cacheRead)}`);
-            if (cacheWrite) statsParts.push(`W${formatTokensCompact(cacheWrite)}`);
-            if ((cacheRead > 0 || cacheWrite > 0) && latestCacheHitRate !== undefined) {
-              statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
-            }
-            if (cost > 0) statsParts.push(`$${cost.toFixed(3)}`);
-            const dimStats = statsParts.length ? theme.fg("dim", statsParts.join(" ") + " ") : "";
-            const row2Left = dimStats + coloredCtx;
+            const row2Left = formatStatsLeftStyled(theme, sessionStats, false);
             const row2Right = cachedStats ? formatOptchatFooterStyled(cachedStats, theme) : "";
             lines = [
               alignRow(row1Left, row1Right, width, ellipsis),
