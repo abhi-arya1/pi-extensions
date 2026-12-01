@@ -10,16 +10,17 @@ import {
 	getShellConfig,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "@mariozechner/pi-ai";
+import { matchesKey } from "@earendil-works/pi-tui";
 
 /**
  * Background Commands (`background-bash.ts`)
  *
  * Overrides Pi's built-in `bash` tool (and `!` / `!!` user bash) so any running
- * shell command can be cleanly detached into the background with `Ctrl+B`
+ * shell command can be cleanly detached into the background with `Alt+B`
  * (or started directly in the background with `background: true`) instead of
  * being killed.
  *
- * - Press `Ctrl+B` while a `bash` command is running (or `Ctrl+Enter` via
+ * - Press `Alt+B` while a `bash` command is running (or `Ctrl+Enter` via
  *   `interrupt-send.ts` to background + interrupt & send):
  *   - Detaches the process group so it keeps running in the background.
  *   - Streams all stdout/stderr to `~/Temp/pi-cmds/cmd-<n>-<ts>.log`.
@@ -255,7 +256,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			const elapsed = formatDuration(Date.now() - fg.startedAt);
 			c.ui.setWidget(
 				WIDGET_KEY,
-				[c.ui.theme.fg("dim", ` ↳ Ctrl+B to run in background (${elapsed})`)],
+				[c.ui.theme.fg("dim", ` ↳ Alt+B to run in background (${elapsed})`)],
 				{ placement: "aboveEditor" },
 			);
 		} else {
@@ -540,7 +541,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		promptSnippet: baseBash.promptSnippet,
 		promptGuidelines: [
 			...(baseBash.promptGuidelines ?? []),
-			"For long-running commands you don't want to block on (builds, test suites, dev servers, watches), pass `background: true` to `bash`. Commands can also be detached mid-run by the user (Ctrl+B / Ctrl+Enter). Use `cmd_zoom` to inspect progress/output, `cmd_list` to list running/finished commands, or `cmd_kill` to stop one.",
+			"For long-running commands you don't want to block on (builds, test suites, dev servers, watches), pass `background: true` to `bash`. Commands can also be detached mid-run by the user (Alt+B / Ctrl+Enter). Use `cmd_zoom` to inspect progress/output, `cmd_list` to list running/finished commands, or `cmd_kill` to stop one.",
 		],
 		parameters: BashParamsSchema,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -604,7 +605,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Also allow `!` / `!!` user bash commands to be backgrounded with Ctrl+B
+	// Also allow `!` / `!!` user bash commands to be backgrounded with Alt+B
 	pi.on("user_bash", (_event, ctx) => {
 		latestCtx = ctx;
 		return { operations: createBackgroundableOps() };
@@ -768,35 +769,27 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Ctrl+B: detach the currently running foreground bash command
-	pi.registerShortcut("ctrl+b", {
-		description: "Move the currently running bash command to the background",
-		handler: async (ctx) => {
-			latestCtx = ctx;
+	// Alt+B: detach the currently running foreground bash command.
+	// Handled via onTerminalInput instead of registerShortcut to avoid conflicting
+	// with Pi's built-in `tui.editor.cursorWordLeft` (`alt+b`) when idle.
+	let unsubInput: (() => void) | undefined;
+	function bindAltB(ctx: ExtensionContext): void {
+		unsubInput?.();
+		unsubInput = undefined;
+		if (!ctx.hasUI) return;
+		unsubInput = ctx.ui.onTerminalInput((data) => {
+			if (!matchesKey(data, "alt+b")) return undefined;
 			const fg = foregroundStack[foregroundStack.length - 1];
-			if (!fg?.detachForeground) {
-				if (ctx.hasUI) {
-					const running = runningBgJobs();
-					if (running.length > 0) {
-						ctx.ui.notify(
-							`${running.length} command${running.length === 1 ? "" : "s"} running — use /cmds to inspect`,
-							"info",
-						);
-					} else {
-						ctx.ui.notify("No running command to detach", "info");
-					}
-				}
-				return;
-			}
+			if (!fg?.detachForeground) return undefined;
+			latestCtx = ctx;
 			fg.detachForeground();
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`Running in background: ${fg.id} (pid ${fg.pid}) → ${fg.logPath}`,
-					"info",
-				);
-			}
-		},
-	});
+			ctx.ui.notify(
+				`Running in background: ${fg.id} (pid ${fg.pid}) → ${fg.logPath}`,
+				"info",
+			);
+			return { consume: true };
+		});
+	}
 
 	// /cmds command for interactive inspection & cleanup
 	pi.registerCommand("cmds", {
@@ -847,7 +840,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 
 			const list = allBgJobs();
 			if (list.length === 0) {
-				ctx.ui.notify("No background commands. Press Ctrl+B while a command is running to detach it.", "info");
+				ctx.ui.notify("No background commands. Press Alt+B while a command is running to detach it.", "info");
 				return;
 			}
 			const summary = list
@@ -889,10 +882,13 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		latestCtx = ctx;
+		bindAltB(ctx);
 		updateUi(ctx);
 	});
 
 	pi.on("session_shutdown", () => {
+		unsubInput?.();
+		unsubInput = undefined;
 		if (fgTimer) {
 			clearInterval(fgTimer);
 			fgTimer = undefined;
