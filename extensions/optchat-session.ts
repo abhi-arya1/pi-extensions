@@ -72,7 +72,7 @@ export function ensureSessionProfile(name: string, home = optchatHome()): string
   const configPath = path.join(dir, "config.json");
   if (!existsSync(configPath)) {
     const config = {
-      compactor: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", thinking: "off" },
+      compactor: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017", thinking: "off" },
       subagent: { provider: "devin", model: "gemini-4-neon", thinking: "medium" },
       subagentLevels: 1,
       maxAgents: 8,
