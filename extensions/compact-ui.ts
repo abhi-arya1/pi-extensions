@@ -488,6 +488,126 @@ function buildAskQuestionsRenderer(fallback: ToolRenderer | undefined): ToolRend
 	};
 }
 
+function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefined): ToolRenderer {
+	const formatCmdArgs = (args: any): string => {
+		if (!args || typeof args !== "object") return "";
+		if (toolName === "cmd_zoom") {
+			const parts: string[] = [];
+			if (typeof args.id === "string") parts.push(args.id);
+			if (typeof args.grep === "string") parts.push(`grep=${oneLine(args.grep, 32)}`);
+			else if (typeof args.offset === "number") {
+				const end = typeof args.limit === "number" ? `+${args.limit}B` : "+";
+				parts.push(`@${args.offset}${end}`);
+			} else if (typeof args.tailBytes === "number") {
+				parts.push(`tail ${args.tailBytes}B`);
+			}
+			return parts.join(" · ");
+		}
+		if (toolName === "cmd_kill") {
+			if (typeof args.id === "string") {
+				return args.force ? `${args.id} (SIGKILL)` : args.id;
+			}
+		}
+		return "";
+	};
+
+	const formatBytesCompact = (n: number): string => {
+		if (n < 1024) return `${n}B`;
+		if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+		return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+	};
+
+	return {
+		renderShell: "self",
+		renderCall(args: any, theme: any, context: any) {
+			if (context.expanded) {
+				return renderExpandedFallbackCall(toolName, args, theme, context, fallback);
+			}
+			const component =
+				context.lastComponent instanceof Container && !(context.lastComponent instanceof Box)
+					? context.lastComponent
+					: new Container();
+			component.clear();
+			const isRunning = context.isPartial || !context.argsComplete;
+			if (!isRunning) return component;
+			const argSummary = formatCmdArgs(args);
+			component.addChild(
+				new SingleLineList(
+					[
+						`  ${theme.fg("warning", "◐")} ${theme.fg("toolTitle", toolName)}${argSummary ? ` ${theme.fg("muted", argSummary)}` : ""}`,
+					],
+					theme.fg("dim", "…"),
+				),
+			);
+			return component;
+		},
+		renderResult(result: any, options: ToolRenderResultOptions, theme: any, context: ToolResultRendererContext) {
+			if (options.expanded) {
+				return renderExpandedFallbackResult(result, options, theme, context, fallback);
+			}
+			const component =
+				context.lastComponent instanceof Container && !(context.lastComponent instanceof Box)
+					? context.lastComponent
+					: new Container();
+			component.clear();
+
+			const ell = theme.fg("dim", "…");
+			const icon = context.isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+			const title = theme.fg(context.isError ? "error" : "toolTitle", toolName);
+			const argSummary = formatCmdArgs(context.args);
+			const details = result?.details as Record<string, any> | undefined;
+
+			if (context.isError) {
+				const errText = oneLine(extractText(result), 90);
+				component.addChild(
+					new SingleLineList(
+						[`  ${icon} ${title}${argSummary ? ` ${theme.fg("muted", argSummary)}` : ""}${errText ? ` ${theme.fg("error", errText)}` : ""}`],
+						ell,
+					),
+				);
+				return component;
+			}
+
+			let meta = "";
+			if (toolName === "cmd_zoom" && details) {
+				const st =
+					details.status === "running"
+						? theme.fg("accent", `running ${details.elapsed ?? ""}`.trim())
+						: theme.fg("muted", `exited(${details.signal ?? details.exitCode ?? 0}) ${details.elapsed ?? ""}`.trim());
+				const size = typeof details.totalBytes === "number" ? theme.fg("dim", formatBytesCompact(details.totalBytes)) : "";
+				const sep = theme.fg("dim", " · ");
+				meta = ` ${[st, size].filter(Boolean).join(sep)}`;
+			} else if (toolName === "cmd_list" && details) {
+				const total = Number(details.total ?? 0);
+				const running = Number(details.running ?? 0);
+				const exited = Number(details.exited ?? 0);
+				if (total === 0) {
+					meta = ` ${theme.fg("dim", "none")}`;
+				} else {
+					const parts: string[] = [];
+					if (running > 0) parts.push(theme.fg("accent", `${running} running`));
+					if (exited > 0) parts.push(theme.fg("dim", `${exited} exited`));
+					meta = ` ${parts.join(theme.fg("dim", ", "))}`;
+				}
+			} else if (toolName === "cmd_kill" && details) {
+				if (details.alreadyExited) {
+					meta = ` ${theme.fg("dim", `already exited (${details.exitCode ?? 0})`)}`;
+				} else if (details.ok) {
+					meta = ` ${theme.fg("dim", `sent ${details.signal ?? "SIGTERM"}`)}`;
+				}
+			}
+
+			component.addChild(
+				new SingleLineList(
+					[`  ${icon} ${title}${argSummary ? ` ${theme.fg("muted", argSummary)}` : ""}${meta}`],
+					ell,
+				),
+			);
+			return component;
+		},
+	};
+}
+
 function buildGenericCompactRenderer(toolName: string, fallback: ToolRenderer | undefined): ToolRenderer {
 	return {
 		renderShell: "self",
@@ -616,6 +736,9 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		const fallback = next();
 		if (toolName === "codemode") return buildCodemodeRenderer(fallback);
 		if (toolName === "ask_questions") return buildAskQuestionsRenderer(fallback);
+		if (toolName === "cmd_zoom" || toolName === "cmd_list" || toolName === "cmd_kill") {
+			return buildCmdToolRenderer(toolName, fallback);
+		}
 		return buildGenericCompactRenderer(toolName, fallback);
 	});
 

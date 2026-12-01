@@ -344,13 +344,20 @@ export default function optchatSession(pi: ExtensionAPI) {
           const ellipsis = theme.fg("dim", "…");
           const narrow = width < 72;
 
-          // Row 1: pwd (branch) • session name
+          const otherStatusEntries = Array.from(footerData.getExtensionStatuses().entries())
+            .filter(([k]) => k !== "optchat" && k !== "optchat.role" && k !== "optchat-compact");
+          const runningCmds = footerData.getExtensionStatuses().get("running-commands")?.trim();
+
+          // Row 1: pwd (branch) • session name • N command(s)
           let pwd = formatPwdShort(ctx.cwd);
           const branch = footerData.getGitBranch();
           const sessionName = pi.getSessionName()?.trim();
           if (branch) pwd = `${pwd} (${branch})`;
           if (sessionName) pwd = `${pwd} • ${sessionName}`;
-          const row1Left = theme.fg("dim", pwd);
+          let row1Left = theme.fg("dim", pwd);
+          if (runningCmds) {
+            row1Left += `${theme.fg("dim", " • ")}${runningCmds}`;
+          }
 
           const model = ctx.model;
           const modelId = model?.id || "no-model";
@@ -434,8 +441,8 @@ export default function optchatSession(pi: ExtensionAPI) {
           }
 
           // Preserve any non-optchat extension statuses on a 3rd line if present
-          const otherStatuses = Array.from(footerData.getExtensionStatuses().entries())
-            .filter(([k]) => k !== "optchat" && k !== "optchat.role" && k !== "optchat-compact")
+          const otherStatuses = otherStatusEntries
+            .filter(([k]) => k !== "running-commands")
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([, text]) => text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim())
             .filter(Boolean);
