@@ -136,6 +136,53 @@ export default function promptStashExtension(pi: ExtensionAPI) {
 					super.setWorkingStatusIndicator(indicator);
 				}
 
+				/**
+				 * Allow inline `/slash` autocomplete at any token boundary (e.g. `use /rex`
+				 * or on continuation lines) in addition to line 0 column 0.
+				 *
+				 * Note: `isInSlashCommandNameContext` is intentionally NOT widened so that
+				 * pressing Enter on an inline `/skill:...` completion inserts it without
+				 * immediately submitting the prompt (see Editor.confirmAutocomplete).
+				 */
+				private isAtInlineSlashToken(textBeforeCursor: string): boolean {
+					// Matches `/` at line start or preceded by whitespace / opening wrapper,
+					// followed by optional command characters (no second `/` so paths like `/tmp/foo` don't match).
+					return /(?:^|[\s(\[{<"'=])\/[a-zA-Z0-9._:-]*$/.test(textBeforeCursor);
+				}
+
+				override handleInput(data: string): void {
+					const wasShowing = this.isShowingAutocomplete();
+					const stateBefore = (this as any).state as { lines: string[]; cursorLine: number; cursorCol: number } | undefined;
+					const lineBefore = stateBefore ? (stateBefore.lines[stateBefore.cursorLine] ?? "") : "";
+					const beforeCursorPre = stateBefore ? lineBefore.slice(0, stateBefore.cursorCol) : "";
+
+					// Tab on an inline `/...` token should open the inline slash menu rather than forcing file completion
+					if (!wasShowing && (data === "\t" || matchesKey(data, Key.tab)) && this.isAtInlineSlashToken(beforeCursorPre)) {
+						(this as any).tryTriggerAutocomplete?.(true);
+						return;
+					}
+
+					super.handleInput(data);
+					// If Editor didn't open autocomplete (because cursor wasn't at line 0 start),
+					// trigger autocomplete whenever the user types or backspaces into an inline `/...` token.
+					if (!wasShowing && !this.isShowingAutocomplete()) {
+						const state = (this as any).state as { lines: string[]; cursorLine: number; cursorCol: number } | undefined;
+						if (state) {
+							const line = state.lines[state.cursorLine] ?? "";
+							const beforeCursor = line.slice(0, state.cursorCol);
+							// Avoid re-triggering on Escape/navigation keys; only trigger on printable char or backspace/delete
+							const isEditKey =
+								data === "/" ||
+								data === "\x7f" ||
+								data === "\b" ||
+								(data.length === 1 && /[a-zA-Z0-9._:-]/.test(data));
+							if (isEditKey && this.isAtInlineSlashToken(beforeCursor)) {
+								(this as any).tryTriggerAutocomplete?.();
+							}
+						}
+					}
+				}
+
 				private buildRightBadge(maxWidth: number): string {
 					const uiTheme = ctx.ui.theme;
 					const count = stack.length;

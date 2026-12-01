@@ -16,7 +16,8 @@
       "./extensions/rex-resume.ts",
       "./extensions/optchat-viewer.ts",
       "./extensions/interrupt-send.ts",
-      "./extensions/background-bash.ts"
+      "./extensions/background-bash.ts",
+      "./extensions/inline-slash.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"

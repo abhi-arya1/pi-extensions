@@ -14,7 +14,8 @@ Portable Pi coding agent environment — custom extensions, theme, config templa
 │   ├── prompt-stash.ts      # Native prompt editor: '>' idle caret (hidden on '!'), inline spinner, persisted interactive stash picker ('≡' badge), compaction border
 │   ├── ask-questions.ts     # Restyled interactive structured-question TUI (forked from pi-questions)
 │   ├── rex-resume.ts        # OSC 7577 Program Resume reporter so Rex automatically resumes Pi sessions across server restarts
-│   └── optchat-viewer.ts    # Read-only OptChat memory timeline overlay (click footer `mem` or `/mem`)
+│   ├── optchat-viewer.ts    # Read-only OptChat memory timeline overlay (click footer `mem` or `/mem`)
+│   └── inline-slash.ts      # Inline `/skill:...` autocomplete & expansion at any point in a prompt
 ├── themes/
 │   └── clean-dark.json      # Ghostty/Rex-inspired dark theme with charcoal surfaces and crisp primaries
 ├── config/
