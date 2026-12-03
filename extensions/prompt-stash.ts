@@ -183,34 +183,68 @@ export default function promptStashExtension(pi: ExtensionAPI) {
 					}
 				}
 
-				private buildRightBadge(maxWidth: number): string {
+				private buildOptchatSegment(compact: boolean): string {
+					const uiTheme = ctx.ui.theme;
+					if (optchatState.kind === "compacting") {
+						const frame = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
+						return compact
+							? `${uiTheme.fg("warning", frame)} ${uiTheme.fg("dim", "compacting")}`
+							: `${uiTheme.fg("warning", frame)} ${uiTheme.fg("dim", optchatState.text)}`;
+					}
+					if (optchatState.kind === "done") {
+						return `${uiTheme.fg("success", "✓")} ${uiTheme.fg("dim", optchatState.text)}`;
+					}
+					return "";
+				}
+
+				private buildStashSegment(compact: boolean): string {
 					const uiTheme = ctx.ui.theme;
 					const count = stack.length;
 					if (count === 0) return "";
-					const full = ` ${uiTheme.fg("accent", "≡")} ${uiTheme.fg("muted", `${count} stashed`)} ${uiTheme.fg("dim", "· alt+s")} `;
-					if (visibleWidth(full) <= maxWidth) return full;
-					const compact = ` ${uiTheme.fg("accent", "≡")} ${uiTheme.fg("muted", String(count))} `;
-					if (visibleWidth(compact) <= maxWidth) return compact;
+					return compact
+						? `${uiTheme.fg("accent", "≡")} ${uiTheme.fg("muted", String(count))}`
+						: `${uiTheme.fg("accent", "≡")} ${uiTheme.fg("muted", `${count} stashed`)} ${uiTheme.fg("dim", "· alt+s")}`;
+				}
+
+				private buildRightBadge(maxWidth: number): string {
+					const uiTheme = ctx.ui.theme;
+					const sep = uiTheme.fg("dim", " ⋅ ");
+					const hasOptchat = optchatState.kind !== "idle";
+					const hasStash = stack.length > 0;
+					if (!hasOptchat && !hasStash) return "";
+
+					const candidates: string[] = [];
+					if (hasOptchat && hasStash) {
+						candidates.push(
+							` ${this.buildOptchatSegment(false)}${sep}${this.buildStashSegment(false)} `,
+							` ${this.buildOptchatSegment(true)}${sep}${this.buildStashSegment(false)} `,
+							` ${this.buildOptchatSegment(true)}${sep}${this.buildStashSegment(true)} `,
+							` ${this.buildOptchatSegment(true)} `,
+							` ${this.buildStashSegment(true)} `,
+						);
+					} else if (hasOptchat) {
+						candidates.push(
+							` ${this.buildOptchatSegment(false)} `,
+							` ${this.buildOptchatSegment(true)} `,
+						);
+					} else {
+						candidates.push(
+							` ${this.buildStashSegment(false)} `,
+							` ${this.buildStashSegment(true)} `,
+						);
+					}
+
+					for (const candidate of candidates) {
+						if (visibleWidth(candidate) <= maxWidth) return candidate;
+					}
 					return "";
 				}
 
 				private buildLeftStatus(maxWidth: number): string {
-					const uiTheme = ctx.ui.theme;
 					// For retry/compaction/branchSummary (non-working indicators), keep Pi's helpful status text in border
 					if (this.activeIndicator && this.activeIndicator.kind && this.activeIndicator.kind !== "working") {
 						const s = this.activeIndicator.renderInBorder?.(maxWidth) ?? "";
 						if (visibleWidth(s) > 0) return ` ${s} `;
-					}
-					// Otherwise show OptChat compaction status cleanly embedded in the top border
-					if (optchatState.kind === "compacting") {
-						const frame = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length];
-						const full = ` ${uiTheme.fg("warning", frame)} ${uiTheme.fg("dim", optchatState.text)} `;
-						if (visibleWidth(full) <= maxWidth) return full;
-						const short = ` ${uiTheme.fg("warning", frame)} ${uiTheme.fg("dim", "compacting")} `;
-						if (visibleWidth(short) <= maxWidth) return short;
-					} else if (optchatState.kind === "done") {
-						const full = ` ${uiTheme.fg("success", "✓")} ${uiTheme.fg("dim", optchatState.text)} `;
-						if (visibleWidth(full) <= maxWidth) return full;
 					}
 					return "";
 				}

@@ -246,7 +246,6 @@ export function formatOptchatFooter(s: OptchatStats): string {
   if (s.compactorCost > 0) {
     parts.push(`$${s.compactorCost < 0.01 ? s.compactorCost.toFixed(4) : s.compactorCost.toFixed(3)}`);
   }
-  if (s.pending > 0) parts.push(`${s.pending} compacting`);
   return parts.join(" · ");
 }
 
@@ -264,9 +263,6 @@ function formatOptchatFooterStyled(s: OptchatStats, theme: Theme, narrow = false
   if (!narrow && s.compactorCost > 0) {
     const costStr = s.compactorCost < 0.01 ? s.compactorCost.toFixed(4) : s.compactorCost.toFixed(3);
     parts.push(theme.fg("dim", `$${costStr}`));
-  }
-  if (s.pending > 0) {
-    parts.push(theme.fg("warning", narrow ? `${s.pending} compacting` : `${s.pending} compacting`));
   }
   return parts.join(sep);
 }
