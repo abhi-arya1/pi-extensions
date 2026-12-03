@@ -748,10 +748,13 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 	pi.registerCommand("clear", {
 		description: "Start a new session (alias for /new)",
 		handler: async (_args, ctx) => {
-			const res = await ctx.newSession();
-			if (!res.cancelled && ctx.hasUI) {
-				ctx.ui.notify("New session started", "info");
-			}
+			await ctx.newSession({
+				withSession: async (nextCtx) => {
+					if (nextCtx.hasUI) {
+						nextCtx.ui.notify("New session started", "info");
+					}
+				},
+			});
 		},
 	});
 
