@@ -1,10 +1,12 @@
 import type {
 	ExtensionAPI,
 	ToolRenderResultOptions,
-	ToolRenderer,
-	ToolResultRendererContext,
+	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
+
+type ToolRenderer = ToolRenderers;
+type ToolResultRendererContext = Parameters<NonNullable<ToolRenderers["renderResult"]>>[3];
 
 /**
  * Single-line-per-entry text component that truncates each line to the actual

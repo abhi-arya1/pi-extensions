@@ -1,9 +1,9 @@
-import { type Static, Type } from "@mariozechner/pi-ai";
+import { type Static, Type } from "typebox";
 import type {
 	AgentToolResult,
 	ExtensionAPI,
 	ExtensionContext,
-} from "@mariozechner/pi-coding-agent";
+} from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
 	type EditorTheme,
@@ -15,7 +15,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
-} from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-tui";
 
 const TOOL_NAME = "ask_questions";
 const TOOL_TITLE = " ? ";

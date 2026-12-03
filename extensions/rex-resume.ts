@@ -9,15 +9,15 @@
  * Security / lifecycle rules followed:
  *  - Reads OSC7577_TOKEN once at load time and removes it from process.env so
  *    child processes (e.g. bash tool calls) do not inherit the terminal token.
- *  - Reports `pi --session <sessionFile>` + `cwd` on session_start,
- *    session_switch, and session_fork.
+ *  - Reports `pi --session <sessionFile>` + `cwd` on `session_start`
+ *    (which covers startup, reload, new, resume, and fork).
  *  - Re-reports on SIGCONT (returning from Ctrl+Z suspend).
  *  - Sends `clear=1` only on clean user exit (not on SIGHUP/SIGTERM/terminal
  *    close, which is when the terminal needs the record to resume).
  */
 
 import { createHash } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const TOKEN = process.env.OSC7577_TOKEN;
 if (TOKEN) {
@@ -92,14 +92,6 @@ export default function rexResumeExtension(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    reportFromCtx(ctx);
-  });
-
-  pi.on("session_switch", async (_event, ctx) => {
-    reportFromCtx(ctx);
-  });
-
-  pi.on("session_fork", async (_event, ctx) => {
     reportFromCtx(ctx);
   });
 

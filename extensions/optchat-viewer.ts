@@ -1006,11 +1006,6 @@ export default function (pi: ExtensionAPI) {
     attachFooterClickListener(ctx);
   });
 
-  pi.on("session_switch", async (_event, ctx) => {
-    lastCtx = ctx;
-    attachFooterClickListener(ctx);
-  });
-
   pi.on("session_shutdown", async () => {
     unsubTerminalInput?.();
     unsubTerminalInput = null;

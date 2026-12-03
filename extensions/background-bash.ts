@@ -8,8 +8,9 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "@mariozechner/pi-ai";
+import { Type } from "typebox";
 import { matchesKey } from "@earendil-works/pi-tui";
 
 /**
@@ -292,17 +293,26 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						return;
 					}
 
-					const { shell, args } = getShellConfig();
+					const shellConfig = getShellConfig();
+					const transport = shellConfig.commandTransport ?? "argv";
+					const baseEnv = env ?? process.env;
 					const id = `cmd-${nextId++}`;
 					const logPath = path.join(tempDir(), `${id}-${Date.now()}.log`);
 					const logStream = createWriteStream(logPath, { flags: "a" });
 
-					const child = spawn(shell, [...args, command], {
-						cwd,
-						env: env ?? process.env,
-						detached: true,
-						stdio: ["ignore", "pipe", "pipe"],
-					});
+					const child = spawn(
+						shellConfig.shell,
+						transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
+						{
+							cwd,
+							env: transport === "env" ? { ...baseEnv, [SHELL_COMMAND_ENV_VAR]: command } : baseEnv,
+							detached: true,
+							stdio: [transport === "stdin" ? "pipe" : "ignore", "pipe", "pipe"],
+						},
+					);
+					if (transport === "stdin" && child.stdin) {
+						child.stdin.end(command);
+					}
 
 					if (!child.pid) {
 						logStream.end();
@@ -454,17 +464,25 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	}
 
 	function startDetachedCommand(command: string, cwd: string): BgJob {
-		const { shell, args } = getShellConfig();
+		const shellConfig = getShellConfig();
+		const transport = shellConfig.commandTransport ?? "argv";
 		const id = `cmd-${nextId++}`;
 		const logPath = path.join(tempDir(), `${id}-${Date.now()}.log`);
 		const logStream = createWriteStream(logPath, { flags: "a" });
 
-		const child = spawn(shell, [...args, command], {
-			cwd,
-			env: process.env,
-			detached: true,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		const child = spawn(
+			shellConfig.shell,
+			transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
+			{
+				cwd,
+				env: transport === "env" ? { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } : process.env,
+				detached: true,
+				stdio: [transport === "stdin" ? "pipe" : "ignore", "pipe", "pipe"],
+			},
+		);
+		if (transport === "stdin" && child.stdin) {
+			child.stdin.end(command);
+		}
 
 		if (!child.pid) {
 			logStream.end();
@@ -647,6 +665,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 				const known = allBgJobs().map((j) => j.id).join(", ") || "none";
 				return {
 					content: [{ type: "text", text: `Unknown command "${params.id}". Known commands: ${known}` }],
+					details: undefined,
 					isError: true,
 				};
 			}
@@ -744,6 +763,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			if (!job) {
 				return {
 					content: [{ type: "text", text: `Unknown command "${params.id}".` }],
+					details: undefined,
 					isError: true,
 				};
 			}

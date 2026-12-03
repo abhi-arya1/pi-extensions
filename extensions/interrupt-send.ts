@@ -256,16 +256,12 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_switch", (_event, ctx) => {
-		widgetRegistered = false;
-		resetState(ctx);
-		ensureHintWidget(ctx);
-	});
-
-	pi.on("session_fork", (_event, ctx) => {
-		widgetRegistered = false;
-		resetState(ctx);
-		ensureHintWidget(ctx);
+	pi.on("session_start", (event, ctx) => {
+		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
+			widgetRegistered = false;
+			resetState(ctx);
+			ensureHintWidget(ctx);
+		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
