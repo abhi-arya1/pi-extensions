@@ -12,6 +12,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { matchesKey } from "@earendil-works/pi-tui";
+import {
+	AUTONOMY_EVENTS,
+	type ActiveWorkItem,
+	type QueryActivePayload,
+	type WakeSignal,
+} from "../lib/autonomy-signals.ts";
 
 /**
  * Background Commands (`background-bash.ts`)
@@ -38,7 +44,10 @@ const STATUS_KEY = "running-commands";
 const WIDGET_KEY = "background-bash-hint";
 const BG_SENTINEL_PREFIX = "__PI_BG_DETACHED__:";
 const PREVIEW_MAX_CHARS = 2400;
+const WAKE_TAIL_BYTES = 2048;
 const MAX_READ_BYTES = 64 * 1024;
+const DEFAULT_WAIT_TIMEOUT_SEC = 180;
+const MAX_WAIT_TIMEOUT_SEC = 600;
 
 const BashParamsSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
@@ -48,7 +57,13 @@ const BashParamsSchema = Type.Object({
 	background: Type.Optional(
 		Type.Boolean({
 			description:
-				"If true, start the command detached in the background immediately and return its command ID (cmd-N), PID, and log path so you can continue working and inspect it later with cmd_zoom / cmd_list / cmd_kill.",
+				"If true, start the command detached in the background immediately and return its command ID (cmd-N), PID, and log path. By default Pi automatically wakes you when it exits (wakeOnExit=true).",
+		}),
+	),
+	wakeOnExit: Type.Optional(
+		Type.Boolean({
+			description:
+				"When background=true (or detached via Alt+B), automatically wake the agent when this command exits (default: true). Set false for long-lived servers/daemons you never expect to exit.",
 		}),
 	),
 });
@@ -72,6 +87,10 @@ interface BgJob {
 	detachForeground?: () => void;
 	/** True while still attached to the foreground tool call. */
 	foreground: boolean;
+	/** If true, emit an autonomy:wake signal when this job exits in the background. */
+	wakeOnExit: boolean;
+	/** Pending waiters (cmd_wait) notified synchronously on exit. */
+	exitListeners: Set<() => void>;
 }
 
 function tempDir(): string {
@@ -334,6 +353,8 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						child,
 						logStream,
 						foreground: true,
+						wakeOnExit: true,
+						exitListeners: new Set(),
 					};
 
 					jobs.set(id, job);
@@ -411,6 +432,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						job.status = "exited";
 						job.exitedAt = Date.now();
 						logStream.end();
+						notifyExitListeners(job);
 						if (!settled) {
 							settled = true;
 							cleanupForeground();
@@ -418,6 +440,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 							reject(err);
 						} else {
 							updateUi();
+							emitJobWake(job);
 						}
 					});
 
@@ -427,6 +450,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						job.exitCode = code;
 						job.signal = sig;
 						logStream.end();
+						notifyExitListeners(job);
 
 						if (detached) {
 							showDoneBanner(job);
@@ -441,6 +465,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 									!sig && (code ?? 0) === 0 ? "info" : "warning",
 								);
 							}
+							emitJobWake(job);
 							return;
 						}
 
@@ -463,7 +488,49 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		};
 	}
 
-	function startDetachedCommand(command: string, cwd: string): BgJob {
+	function notifyExitListeners(job: BgJob): void {
+		for (const fn of job.exitListeners) {
+			try {
+				fn();
+			} catch {
+				// ignore listener errors
+			}
+		}
+		job.exitListeners.clear();
+	}
+
+	function emitJobWake(job: BgJob): void {
+		if (!job.wakeOnExit) return;
+		const statusStr = job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`;
+		const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
+		const summary = `${job.id} exited (${statusStr}, ${dur})`;
+		const slice = readLogSlice(job.logPath, { tailBytes: WAKE_TAIL_BYTES });
+		const bodyLines = [
+			`Command: ${job.command}`,
+			`Cwd: ${job.cwd}`,
+			`Status: ${statusStr} | Duration: ${dur} | Output: ${formatBytes(job.bytesWritten)}`,
+			`Log: ${job.logPath}`,
+		];
+		if (slice.totalBytes > 0) {
+			bodyLines.push("", "--- Tail ---", slice.text.trimEnd());
+		}
+		const wake: WakeSignal = {
+			source: "cmd",
+			id: job.id,
+			summary,
+			body: bodyLines.join("\n"),
+			meta: {
+				id: job.id,
+				pid: job.pid,
+				exitCode: job.exitCode,
+				signal: job.signal,
+				logPath: job.logPath,
+			},
+		};
+		pi.events.emit(AUTONOMY_EVENTS.WAKE, wake);
+	}
+
+	function startDetachedCommand(command: string, cwd: string, wakeOnExit = true): BgJob {
 		const shellConfig = getShellConfig();
 		const transport = shellConfig.commandTransport ?? "argv";
 		const id = `cmd-${nextId++}`;
@@ -505,6 +572,8 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			child,
 			logStream,
 			foreground: false,
+			wakeOnExit,
+			exitListeners: new Set(),
 		};
 
 		jobs.set(id, job);
@@ -522,7 +591,9 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			job.status = "exited";
 			job.exitedAt = Date.now();
 			logStream.end();
+			notifyExitListeners(job);
 			updateUi();
+			emitJobWake(job);
 		});
 
 		child.once("close", (code, sig) => {
@@ -531,6 +602,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			job.exitCode = code;
 			job.signal = sig;
 			logStream.end();
+			notifyExitListeners(job);
 			showDoneBanner(job);
 			updateUi();
 			if (latestCtx?.hasUI) {
@@ -542,6 +614,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 					!sig && (code ?? 0) === 0 ? "info" : "warning",
 				);
 			}
+			emitJobWake(job);
 		});
 
 		return job;
@@ -555,22 +628,27 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "bash",
 		label: baseBash.label,
-		description: `${baseBash.description} Pass background=true to start a long-running command detached immediately and inspect it later with cmd_zoom / cmd_list / cmd_kill.`,
+		description: `${baseBash.description} Pass background=true to start a long-running command detached immediately; by default Pi automatically wakes you on exit (wakeOnExit=true). Inspect or control with cmd_zoom / cmd_wait / cmd_list / cmd_kill.`,
 		promptSnippet: baseBash.promptSnippet,
 		promptGuidelines: [
 			...(baseBash.promptGuidelines ?? []),
-			"For long-running commands you don't want to block on (builds, test suites, dev servers, watches), pass `background: true` to `bash`. Commands can also be detached mid-run by the user (Alt+B / Ctrl+Enter). Use `cmd_zoom` to inspect progress/output, `cmd_list` to list running/finished commands, or `cmd_kill` to stop one.",
+			"For long-running commands you don't want to block on (builds, deploys, test suites), pass `background: true` to `bash`. By default `wakeOnExit` is `true`, so Pi will automatically wake you when the command exits — no need to poll or sleep. Set `wakeOnExit: false` for daemons/dev servers that run indefinitely. Use `cmd_wait` only when you have no parallel work and need the exit result before the next step in the same turn. Use `cmd_zoom`, `cmd_list`, or `cmd_kill` to inspect or stop jobs.",
 		],
 		parameters: BashParamsSchema,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			latestCtx = ctx;
 			if (params.background) {
-				const job = startDetachedCommand(params.command, ctx.cwd);
+				const wakeOnExit = params.wakeOnExit ?? true;
+				const job = startDetachedCommand(params.command, ctx.cwd, wakeOnExit);
+				const wakeNote = wakeOnExit
+					? "Auto-wake on exit is enabled (Pi will wake you when it finishes; no polling needed)."
+					: "Auto-wake on exit is disabled (wakeOnExit=false).";
 				const text = [
 					`[Started in background as ${job.id} (pid ${job.pid})]`,
 					`Command: ${job.command}`,
 					`Log: ${job.logPath}`,
-					`Use cmd_zoom(id="${job.id}") to check status/output, or cmd_kill(id="${job.id}") to stop it.`,
+					wakeNote,
+					`Use cmd_zoom(id="${job.id}") to inspect output, cmd_wait(ids=["${job.id}"]) to block until exit, or cmd_kill(id="${job.id}") to stop it.`,
 				].join("\n");
 				return {
 					content: [{ type: "text", text }],
@@ -579,6 +657,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						jobId: job.id,
 						pid: job.pid,
 						logPath: job.logPath,
+						wakeOnExit,
 					},
 				};
 			}
@@ -714,6 +793,148 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 					endByte: slice.endByte,
 					totalBytes: slice.totalBytes,
 					grep: params.grep,
+				},
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "cmd_wait",
+		label: "cmd_wait",
+		description:
+			"Block until one or more background commands exit (mode='any' or 'all'), or until timeoutSec elapses. Returns exit status and log tail for each command. Prefer wakeOnExit=true when you have other work; use cmd_wait when you need the exit result before the next step in the same turn.",
+		parameters: Type.Object({
+			ids: Type.Array(Type.String({ description: "Command ID, e.g. cmd-1" }), {
+				minItems: 1,
+				description: "Background command IDs to wait on.",
+			}),
+			mode: Type.Optional(
+				Type.Union([Type.Literal("any"), Type.Literal("all")], {
+					description: "Wait for 'all' commands (default) or the first ('any') to exit.",
+				}),
+			),
+			timeoutSec: Type.Optional(
+				Type.Number({
+					description: `Max seconds to wait before returning current state (default ${DEFAULT_WAIT_TIMEOUT_SEC}, max ${MAX_WAIT_TIMEOUT_SEC}).`,
+				}),
+			),
+			tailBytes: Type.Optional(
+				Type.Number({
+					description: `Max tail bytes to include per command (default ${WAKE_TAIL_BYTES}, max ${MAX_READ_BYTES}).`,
+				}),
+			),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			latestCtx = ctx;
+			const mode = params.mode ?? "all";
+			const timeoutSec = Math.max(
+				1,
+				Math.min(params.timeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC, MAX_WAIT_TIMEOUT_SEC),
+			);
+			const tailBytes = Math.max(
+				256,
+				Math.min(params.tailBytes ?? WAKE_TAIL_BYTES, MAX_READ_BYTES),
+			);
+
+			const targetJobs: BgJob[] = [];
+			const missing: string[] = [];
+			for (const id of params.ids) {
+				const job = jobs.get(id);
+				if (job) targetJobs.push(job);
+				else missing.push(id);
+			}
+			if (missing.length > 0) {
+				const known = allBgJobs().map((j) => j.id).join(", ") || "none";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Unknown command(s): ${missing.join(", ")}. Known commands: ${known}`,
+						},
+					],
+					details: undefined,
+					isError: true,
+				};
+			}
+
+			const isSatisfied = () =>
+				mode === "any"
+					? targetJobs.some((j) => j.status === "exited")
+					: targetJobs.every((j) => j.status === "exited");
+
+			let timedOut = false;
+			let aborted = false;
+
+			if (!isSatisfied()) {
+				await new Promise<void>((resolve) => {
+					const cleanups: Array<() => void> = [];
+					const finish = () => {
+						for (const fn of cleanups) fn();
+						resolve();
+					};
+
+					const check = () => {
+						if (isSatisfied()) finish();
+					};
+
+					for (const job of targetJobs) {
+						if (job.status === "running") {
+							job.exitListeners.add(check);
+							cleanups.push(() => job.exitListeners.delete(check));
+						}
+					}
+
+					const timer = setTimeout(() => {
+						timedOut = true;
+						finish();
+					}, timeoutSec * 1000);
+					cleanups.push(() => clearTimeout(timer));
+
+					if (signal) {
+						const onAbort = () => {
+							aborted = true;
+							finish();
+						};
+						if (signal.aborted) {
+							onAbort();
+							return;
+						}
+						signal.addEventListener("abort", onAbort, { once: true });
+						cleanups.push(() => signal.removeEventListener("abort", onAbort));
+					}
+				});
+			}
+
+			const header = aborted
+				? "[cmd_wait aborted]"
+				: timedOut
+					? `[cmd_wait timed out after ${timeoutSec}s — commands still running]`
+					: `[cmd_wait satisfied (${mode})]`;
+
+			const sections = targetJobs.map((job) => {
+				const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
+				const st =
+					job.status === "running"
+						? `running (${dur})`
+						: `exited (${job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`}, ${dur})`;
+				const slice = readLogSlice(job.logPath, { tailBytes });
+				const tailBlock =
+					slice.totalBytes > 0 ? `\n--- Tail (${slice.endByte - slice.startByte}B / ${slice.totalBytes}B) ---\n${slice.text.trimEnd()}` : "";
+				return `${job.id} | pid ${job.pid} | ${st}\nCommand: ${job.command}\nLog: ${job.logPath}${tailBlock}`;
+			});
+
+			return {
+				content: [{ type: "text", text: `${header}\n\n${sections.join("\n\n")}` }],
+				details: {
+					mode,
+					timedOut,
+					aborted,
+					jobs: targetJobs.map((j) => ({
+						id: j.id,
+						status: j.status,
+						exitCode: j.exitCode,
+						signal: j.signal,
+					})),
 				},
 			};
 		},
@@ -898,6 +1119,22 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		) {
 			(payload as { onDetached: (jobs: typeof detached) => void }).onDetached(detached);
 		}
+	});
+
+	// Report active background jobs to the autonomy arbiter
+	pi.events.on(AUTONOMY_EVENTS.QUERY_ACTIVE, (payload: unknown) => {
+		if (!payload || typeof payload !== "object" || !("report" in payload)) return;
+		const report = (payload as QueryActivePayload).report;
+		if (typeof report !== "function") return;
+		const items: ActiveWorkItem[] = allBgJobs()
+			.filter((j) => j.status === "running")
+			.map((j) => ({
+				source: "cmd",
+				id: j.id,
+				label: singleLine(j.command, 48),
+				willWake: j.wakeOnExit,
+			}));
+		if (items.length > 0) report(items);
 	});
 
 	pi.on("session_start", (_event, ctx) => {

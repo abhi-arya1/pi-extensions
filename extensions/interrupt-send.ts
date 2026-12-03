@@ -22,6 +22,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AUTONOMY_EVENTS } from "../lib/autonomy-signals.ts";
 
 function extractText(content: unknown): string {
 	if (typeof content === "string") return content;
@@ -105,12 +106,14 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 			if (!text) {
 				if (lastRunAborted) {
 					lastRunAborted = false;
+					pi.events.emit(AUTONOMY_EVENTS.REARM, { reason: "ctrl+enter-continue" });
 					pi.sendUserMessage("continue");
 				}
 				return;
 			}
 			lastRunAborted = false;
 			ctx.ui.setEditorText("");
+			pi.events.emit(AUTONOMY_EVENTS.REARM, { reason: "ctrl+enter-submit" });
 			pi.sendUserMessage(text, { expandPromptTemplates: true });
 			return;
 		}
@@ -282,6 +285,7 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 		const note = args.trim();
 		const prompt = note ? `continue: ${note}` : "continue";
 		lastRunAborted = false;
+		pi.events.emit(AUTONOMY_EVENTS.REARM, { reason: "continue-command" });
 		if (ctx.isIdle()) {
 			pi.sendUserMessage(prompt, { expandPromptTemplates: true });
 		} else {

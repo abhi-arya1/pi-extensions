@@ -17,6 +17,8 @@
       "./extensions/optchat-viewer.ts",
       "./extensions/interrupt-send.ts",
       "./extensions/background-bash.ts",
+      "./extensions/watch.ts",
+      "./extensions/autonomy.ts",
       "./extensions/inline-slash.ts"
     ],
     "themes": [
