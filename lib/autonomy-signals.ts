@@ -19,7 +19,7 @@ export const AUTONOMY_EVENTS = {
 	REARM: "autonomy:rearm",
 } as const;
 
-export type WakeSource = "cmd" | "watch";
+export type WakeSource = "cmd" | "watch" | "event";
 
 export interface WakeSignal {
 	/** Source category ("cmd" for background-bash, "watch" for watch.ts). */

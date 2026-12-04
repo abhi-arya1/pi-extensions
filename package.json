@@ -19,7 +19,9 @@
       "./extensions/background-bash.ts",
       "./extensions/watch.ts",
       "./extensions/autonomy.ts",
-      "./extensions/inline-slash.ts"
+      "./extensions/inline-slash.ts",
+      "./extensions/mcp-skills.ts",
+      "./extensions/mcp-events.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
