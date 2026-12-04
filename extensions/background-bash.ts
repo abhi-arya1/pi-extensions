@@ -23,12 +23,13 @@ import {
  * Background Commands (`background-bash.ts`)
  *
  * Overrides Pi's built-in `bash` tool (and `!` / `!!` user bash) so any running
- * shell command can be cleanly detached into the background with `Alt+B`
+ * shell command can be cleanly detached into the background with `Ctrl+B`
+ * (`Cmd+B` on macOS)
  * (or started directly in the background with `background: true`) instead of
  * being killed.
  *
- * - Press `Alt+B` while a `bash` command is running (or `Ctrl+Enter` via
- *   `interrupt-send.ts` to background + interrupt & send):
+ * - Press `Ctrl+B` / `Cmd+B` while a `bash` command is running (or `Ctrl+Enter`
+ *   via `interrupt-send.ts` to background + interrupt & send):
  *   - Detaches the process group so it keeps running in the background.
  *   - Streams all stdout/stderr to `~/Temp/pi-cmds/cmd-<n>-<ts>.log`.
  *   - Immediately resolves the tool call with the command id, pid, log path,
@@ -39,6 +40,15 @@ import {
  * - Shows a compact `N command(s)` badge inline on the footer path row and
  *   notifies when a background command exits.
  */
+
+// Keys that detach the running foreground command. Both are accepted on every
+// platform; only the native one is advertised in the hint and messages.
+// `super` needs a terminal that reports it (Ghostty, kitty, WezTerm, foot),
+// which is why the platform label is a hint and not a guard.
+// `alt+b` is kept as a silent last-resort fallback for terminals that never
+// report `super`, so the feature still works where Cmd never arrives.
+const BG_DETACH_KEYS = ["ctrl+b", "super+b", "alt+b"] as const;
+const BG_DETACH_LABEL = process.platform === "darwin" ? "Cmd+B" : "Ctrl+B";
 
 const STATUS_KEY = "running-commands";
 const WIDGET_KEY = "background-bash-hint";
@@ -63,7 +73,7 @@ const BashParamsSchema = Type.Object({
 	wakeOnExit: Type.Optional(
 		Type.Boolean({
 			description:
-				"When background=true (or detached via Alt+B), automatically wake the agent when this command exits (default: true). Set false for long-lived servers/daemons you never expect to exit.",
+				`When background=true (or detached via ${BG_DETACH_LABEL}), automatically wake the agent when this command exits (default: true). Set false for long-lived servers/daemons you never expect to exit.`,
 		}),
 	),
 });
@@ -276,7 +286,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			const elapsed = formatDuration(Date.now() - fg.startedAt);
 			c.ui.setWidget(
 				WIDGET_KEY,
-				[c.ui.theme.fg("dim", ` ↳ Alt+B to run in background (${elapsed})`)],
+				[c.ui.theme.fg("dim", ` ↳ ${BG_DETACH_LABEL} to run in background (${elapsed})`)],
 				{ placement: "aboveEditor" },
 			);
 		} else {
@@ -702,7 +712,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Also allow `!` / `!!` user bash commands to be backgrounded with Alt+B
+	// Also allow `!` / `!!` user bash commands to be backgrounded with Ctrl+B / Cmd+B
 	pi.on("user_bash", (_event, ctx) => {
 		latestCtx = ctx;
 		return { operations: createBackgroundableOps() };
@@ -1010,16 +1020,18 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Alt+B: detach the currently running foreground bash command.
+	// Ctrl+B (Cmd+B on macOS): detach the currently running foreground bash command.
 	// Handled via onTerminalInput instead of registerShortcut to avoid conflicting
-	// with Pi's built-in `tui.editor.cursorWordLeft` (`alt+b`) when idle.
+	// with Pi's built-in `tui.editor.cursorLeft` (`ctrl+b`) and
+	// `tui.editor.cursorWordLeft` (`alt+b`) when idle: the key is only consumed
+	// while a detachable foreground command exists.
 	let unsubInput: (() => void) | undefined;
-	function bindAltB(ctx: ExtensionContext): void {
+	function bindDetachKey(ctx: ExtensionContext): void {
 		unsubInput?.();
 		unsubInput = undefined;
 		if (!ctx.hasUI) return;
 		unsubInput = ctx.ui.onTerminalInput((data) => {
-			if (!matchesKey(data, "alt+b")) return undefined;
+			if (!BG_DETACH_KEYS.some((k) => matchesKey(data, k))) return undefined;
 			const fg = foregroundStack[foregroundStack.length - 1];
 			if (!fg?.detachForeground) return undefined;
 			latestCtx = ctx;
@@ -1081,7 +1093,10 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 
 			const list = allBgJobs();
 			if (list.length === 0) {
-				ctx.ui.notify("No background commands. Press Alt+B while a command is running to detach it.", "info");
+				ctx.ui.notify(
+					`No background commands. Press ${BG_DETACH_LABEL} while a command is running to detach it.`,
+					"info",
+				);
 				return;
 			}
 			const summary = list
@@ -1139,7 +1154,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		latestCtx = ctx;
-		bindAltB(ctx);
+		bindDetachKey(ctx);
 		updateUi(ctx);
 	});
 
