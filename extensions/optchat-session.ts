@@ -339,11 +339,8 @@ function formatStatsLeftStyled(
   narrow: boolean,
 ): string {
   const parts: string[] = [];
+  // Cache hit rate only: the raw ↑/↓/R/W token counters crowd the line.
   if (!narrow) {
-    if (stats.input) parts.push(theme.fg("syntaxFunction", `↑${formatTokensCompact(stats.input)}`));
-    if (stats.output) parts.push(theme.fg("syntaxKeyword", `↓${formatTokensCompact(stats.output)}`));
-    if (stats.cacheRead) parts.push(theme.fg("accent", `R${formatTokensCompact(stats.cacheRead)}`));
-    if (stats.cacheWrite) parts.push(theme.fg("warning", `W${formatTokensCompact(stats.cacheWrite)}`));
     if ((stats.cacheRead > 0 || stats.cacheWrite > 0) && stats.latestCacheHitRate !== undefined) {
       const chTone =
         stats.latestCacheHitRate >= 80
@@ -351,7 +348,7 @@ function formatStatsLeftStyled(
           : stats.latestCacheHitRate >= 50
             ? "warning"
             : "muted";
-      parts.push(theme.fg(chTone, `CH${stats.latestCacheHitRate.toFixed(1)}%`));
+      parts.push(theme.fg(chTone, `◈${stats.latestCacheHitRate.toFixed(1)}%`));
     }
   }
 
