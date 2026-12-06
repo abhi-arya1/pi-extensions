@@ -1,10 +1,10 @@
 /**
  * Shared autonomy signal protocol over `pi.events`.
  *
- * Keeps `autonomy.ts` (arbiter + settle guard), `background-bash.ts`,
- * `watch.ts`, and `interrupt-send.ts` decoupled while sharing one contract for:
+ * Keeps `autonomy.ts` (arbiter + settle guard), `bash-plus.ts`,
+ * `automations.ts`, and `interrupt-send.ts` decoupled while sharing one contract for:
  *   - coalesced async wakes (`autonomy:wake`)
- *   - active background/watch state queries (`autonomy:query-active`)
+ *   - active background/automation state queries (`autonomy:query-active`)
  *   - abort disarm / user re-arm (`autonomy:disarm`, `autonomy:rearm`)
  */
 
@@ -19,12 +19,12 @@ export const AUTONOMY_EVENTS = {
 	REARM: "autonomy:rearm",
 } as const;
 
-export type WakeSource = "cmd" | "watch" | "event";
+export type WakeSource = "cmd" | "automation";
 
 export interface WakeSignal {
-	/** Source category ("cmd" for background-bash, "watch" for watch.ts). */
+	/** Source category ("cmd" for bash-plus, "automation" for automations.ts). */
 	source: WakeSource;
-	/** Stable identifier, e.g. "cmd-4" or "watch-1". */
+	/** Stable identifier, e.g. "cmd-4" or "auto-1". */
 	id: string;
 	/** Short human-readable headline, e.g. "cmd-4 exited (code 0, 12s)". */
 	summary: string;

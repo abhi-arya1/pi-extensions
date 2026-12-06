@@ -19,7 +19,7 @@ import {
  *
  * Centralizes all autonomous wake and continuation decisions in one place:
  *
- * 1. **Wake Arbiter** (listens on `autonomy:wake` from `background-bash.ts` & `watch.ts`):
+ * 1. **Wake Arbiter** (listens on `autonomy:wake` from `bash-plus.ts` & `automations.ts`):
  *    - Coalesces signals arriving within a 1.5s window into a single CustomMessage.
  *    - Respects `Escape` / abort disarm and `/auto off` (silences wakes to TUI notify only).
  *    - Enforces a rolling per-hour wake budget to prevent runaway loops.
@@ -336,7 +336,7 @@ export default function (pi: ExtensionAPI) {
 		const sig = payload as Partial<WakeSignal>;
 		if (typeof sig.id !== "string" || typeof sig.summary !== "string") return;
 		enqueueWake({
-			source: sig.source === "watch" ? "watch" : "cmd",
+			source: sig.source === "automation" ? "automation" : "cmd",
 			id: sig.id,
 			summary: sig.summary,
 			body: typeof sig.body === "string" ? sig.body : "",
@@ -464,7 +464,7 @@ export default function (pi: ExtensionAPI) {
 						customType: CONTINUE_CUSTOM_TYPE,
 						display: true,
 						content:
-							"[Autonomy guard] Proceed autonomously without asking for permission to poll or take routine next steps. Use `watch_start` for external async state or `bash(background: true)` for long commands. Only stop to ask the user (via `ask_questions`) when a genuine decision or approval is required.",
+							"[Autonomy guard] Proceed autonomously without asking for permission to poll or take routine next steps. Use `automation_create` for external async state (CI/PRs/events/schedules) or `bash(background: true)` for long local commands. Only stop to ask the user (via `ask_questions`) when a genuine decision or approval is required.",
 						details: { reason: verdict.reason, attempt: autoContinueCount },
 					},
 				],

@@ -20,7 +20,7 @@ import {
 } from "../lib/autonomy-signals.ts";
 
 /**
- * Background Commands (`background-bash.ts`)
+ * Bash Plus (`bash-plus.ts`)
  *
  * Overrides Pi's built-in `bash` tool (and `!` / `!!` user bash) so any running
  * shell command can be cleanly detached into the background with `Alt+B`
@@ -41,7 +41,7 @@ import {
  */
 
 const STATUS_KEY = "running-commands";
-const WIDGET_KEY = "background-bash-hint";
+const WIDGET_KEY = "bash-plus-hint";
 const BG_SENTINEL_PREFIX = "__PI_BG_DETACHED__:";
 const PREVIEW_MAX_CHARS = 2400;
 const WAKE_TAIL_BYTES = 2048;

@@ -87,6 +87,29 @@ function statusIcon(status: NestedCall["status"], theme: any): string {
 
 function summarizeArgs(toolName: string, args: any, max = 88): string {
 	if (!args || typeof args !== "object") return "";
+	if (toolName === "automation_create") {
+		const parts: string[] = [];
+		if (typeof args.name === "string") parts.push(args.name);
+		if (args.trigger?.type) {
+			const t = args.trigger;
+			const trig =
+				t.type === "every" ? `every ${t.intervalSec}s`
+				: t.type === "at" ? `at ${t.at}`
+				: t.type === "cron" ? `cron ${t.expression}`
+				: t.type === "event" ? `${t.transport}:${t.topic}`
+				: t.type;
+			parts.push(trig);
+		}
+		if (args.action?.type) parts.push(`→ ${args.action.type}`);
+		if (args.scope === "global") parts.push("[global]");
+		if (parts.length > 0) return oneLine(parts.join(" · "), max);
+	}
+	if (toolName === "automation_toggle" && typeof args.id === "string") {
+		return oneLine(`${args.operation ?? ""} ${args.id}`.trim(), max);
+	}
+	if (toolName === "automation_delete" && typeof args.id === "string") {
+		return oneLine(args.id, max);
+	}
 	if (typeof args.path === "string") {
 		const p = shortHome(args.path);
 		if (typeof args.offset === "number") {
@@ -738,6 +761,7 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		const fallback = next();
 		if (toolName === "codemode") return buildCodemodeRenderer(fallback);
 		if (toolName === "ask_questions") return buildAskQuestionsRenderer(fallback);
+		if (toolName === "tla_check" || toolName === "tla_conform") return fallback;
 		if (toolName === "cmd_zoom" || toolName === "cmd_list" || toolName === "cmd_kill") {
 			return buildCmdToolRenderer(toolName, fallback);
 		}

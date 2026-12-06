@@ -16,12 +16,13 @@
       "./extensions/rex-resume.ts",
       "./extensions/optchat-viewer.ts",
       "./extensions/interrupt-send.ts",
-      "./extensions/background-bash.ts",
-      "./extensions/watch.ts",
+      "./extensions/bash-plus.ts",
+      "./extensions/automations.ts",
+      "./extensions/tla.ts",
+      "./extensions/self-reload.ts",
       "./extensions/autonomy.ts",
       "./extensions/inline-slash.ts",
-      "./extensions/mcp-skills.ts",
-      "./extensions/mcp-events.ts"
+      "./extensions/mcp-skills.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"

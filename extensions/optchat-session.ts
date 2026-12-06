@@ -31,6 +31,7 @@ export interface OptchatStats {
   compactorCost: number;
   compactorTokens: number;
   compactorModel: string | null;
+  runningAgents: number;
 }
 
 export function optchatHome(): string {
@@ -195,6 +196,24 @@ function readCompactorUsage(dir: string): { cost: number; tokens: number } {
   return { cost, tokens };
 }
 
+function countRunningAgents(profileDirectory: string): number {
+  const runsDir = path.join(profileDirectory, "runs");
+  if (!existsSync(runsDir)) return 0;
+  let count = 0;
+  try {
+    for (const f of readdirSync(runsDir)) {
+      if (!f.endsWith(".optchat.json")) continue;
+      try {
+        const data = JSON.parse(readFileSync(path.join(runsDir, f), "utf8"));
+        if (data && (data.state === "running" || data.state === "waiting" || data.state === "stopping")) {
+          count++;
+        }
+      } catch { /* ignore partial/corrupt file */ }
+    }
+  } catch { /* ignore */ }
+  return count;
+}
+
 /** Read OptChat stats from disk for a profile name (fast, read-only, lock-free). */
 export function readOptchatStats(profile: string, home = optchatHome()): OptchatStats | null {
   const dir = profileDir(profile, home);
@@ -216,6 +235,7 @@ export function readOptchatStats(profile: string, home = optchatHome()): Optchat
   const viewPercent = Math.min(100, Math.round((viewBytes / viewBudget) * 1000) / 10);
   const pending = Math.max(0, messages - tree.leaves);
   const { cost: compactorCost, tokens: compactorTokens } = readCompactorUsage(dir);
+  const runningAgents = countRunningAgents(dir);
 
   return {
     profile,
@@ -230,6 +250,7 @@ export function readOptchatStats(profile: string, home = optchatHome()): Optchat
     compactorCost,
     compactorTokens,
     compactorModel,
+    runningAgents,
   };
 }
 
@@ -245,6 +266,9 @@ export function formatOptchatFooter(s: OptchatStats): string {
   const parts = [`${kb}/${budgetKb}KB (${Math.round(s.viewPercent)}%)`, `${s.messages}m`, `${s.summaryNodes}n`];
   if (s.compactorCost > 0) {
     parts.push(`$${s.compactorCost < 0.01 ? s.compactorCost.toFixed(4) : s.compactorCost.toFixed(3)}`);
+  }
+  if (s.runningAgents > 0) {
+    parts.push(`${s.runningAgents} agent${s.runningAgents === 1 ? "" : "s"} ●`);
   }
   return parts.join(" · ");
 }
@@ -263,6 +287,10 @@ function formatOptchatFooterStyled(s: OptchatStats, theme: Theme, narrow = false
   if (!narrow && s.compactorCost > 0) {
     const costStr = s.compactorCost < 0.01 ? s.compactorCost.toFixed(4) : s.compactorCost.toFixed(3);
     parts.push(theme.fg("dim", `$${costStr}`));
+  }
+  if (s.runningAgents > 0) {
+    const label = `${s.runningAgents} agent${s.runningAgents === 1 ? "" : "s"}`;
+    parts.push(theme.fg("accent", label) + " " + theme.fg("success", "●"));
   }
   return parts.join(sep);
 }

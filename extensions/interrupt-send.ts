@@ -2,7 +2,7 @@
  * Interrupt-and-Send extension for Pi.
  *
  * - `Ctrl+Enter`: Background any running bash command (so it keeps running via
- *   `background-bash.ts`), interrupt the current agent run, and immediately send
+ *   `bash-plus.ts`), interrupt the current agent run, and immediately send
  *   the first queued steering/follow-up message (keeping remaining queued
  *   messages queued and preserving your editor draft). If nothing is queued,
  *   sends the current editor text.
