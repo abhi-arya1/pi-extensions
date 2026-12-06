@@ -799,7 +799,12 @@ export default function boardExtension(pi: ExtensionAPI): void {
 
 			// Auto-inject senderAgent attribution for this live Pi session
 			if (agentState) {
-				if ((params.action === "messages.post" || params.action === "messages.react") && !body.senderAgent) {
+				if (
+					(params.action === "messages.post" ||
+						params.action === "messages.react" ||
+						params.action === "messages.forward") &&
+					!body.senderAgent
+				) {
 					body.senderAgent = {
 						name: agentState.name,
 						agentId: agentState.id,
@@ -808,9 +813,10 @@ export default function boardExtension(pi: ExtensionAPI): void {
 						rexUri: agentState.identity.rexUri,
 					};
 				}
-				if (params.action === "tasks.claim") {
+				if (params.action === "tasks.claim" || params.action === "agents.typing") {
 					if (!body.agentName) body.agentName = agentState.name;
 					if (!body.agentId) body.agentId = agentState.id;
+					if (params.action === "agents.typing" && !body.harness) body.harness = agentState.identity.harness;
 				}
 			}
 
