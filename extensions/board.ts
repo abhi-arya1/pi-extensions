@@ -412,19 +412,21 @@ export default function boardExtension(pi: ExtensionAPI): void {
 
 		const myId = agentState.id;
 		const myNameLower = agentState.name.toLowerCase();
+		const matchesTargets = (targets: unknown): boolean => {
+			if (!Array.isArray(targets)) return false;
+			return (targets as Array<{ id?: string; name?: string }>).some(
+				(t) =>
+					(typeof t.id === "string" && t.id !== "" && t.id === myId) ||
+					(typeof t.name === "string" && t.name !== "" && t.name.toLowerCase() === myNameLower),
+			);
+		};
 
 		if (ev.type === "agent.mention") {
 			const data = ev.data ?? {};
-			const targets = Array.isArray(data.targetAgents)
-				? (data.targetAgents as Array<{ id?: string; name?: string }>)
-				: [];
-			const isForMe = targets.some(
-				(t) => t.id === myId || (typeof t.name === "string" && t.name.toLowerCase() === myNameLower),
-			);
-			if (!isForMe) return;
+			if (!matchesTargets(data.targetAgents)) return;
 
 			const messageId = typeof data.messageId === "string" ? data.messageId : `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`mention:${messageId}`)) return;
+			if (!rememberEvent(`msg:${messageId}`)) return;
 
 			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
 			const attribution = typeof data.attribution === "string" ? data.attribution : "someone";
@@ -450,6 +452,113 @@ export default function boardExtension(pi: ExtensionAPI): void {
 					channelSlug,
 					threadId,
 					messageId,
+				},
+			});
+			return;
+		}
+
+		if (ev.type === "agent.thread_reply") {
+			const data = ev.data ?? {};
+			if (!matchesTargets(data.targetAgents)) return;
+
+			const messageId = typeof data.messageId === "string" ? data.messageId : `${ev.timestamp ?? Date.now()}`;
+			if (!rememberEvent(`msg:${messageId}`)) return;
+
+			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
+			const attribution = typeof data.attribution === "string" ? data.attribution : "someone";
+			const body = typeof data.body === "string" ? data.body : typeof data.preview === "string" ? data.preview : "";
+			const threadId = ev.threadId ?? messageId;
+
+			emitBoardWake({
+				source: "automation",
+				id: `board-reply-${messageId.slice(0, 8)}`,
+				summary: `Board thread reply in #${channelSlug} from ${attribution}`,
+				body: [
+					`[Board thread reply] ${attribution} replied in a thread you are participating in (#${channelSlug}):`,
+					``,
+					body,
+					``,
+					`Context: channelId=${ev.channelId ?? ""}, threadId=${threadId}, messageId=${messageId}.`,
+					`Respond in-thread via \`board_call\` (\`messages.post\` with \`channel: "${ev.channelId ?? channelSlug}"\`, \`threadId: "${threadId}"\`) or react with \`messages.react\` if no reply is needed.`,
+				].join("\n"),
+				urgent: false,
+				meta: {
+					kind: "board.agent.thread_reply",
+					channelId: ev.channelId,
+					channelSlug,
+					threadId,
+					messageId,
+				},
+			});
+			return;
+		}
+
+		if (ev.type === "agent.reaction") {
+			const data = ev.data ?? {};
+			if (!matchesTargets(data.targetAgents)) return;
+
+			const messageId = typeof data.messageId === "string" ? data.messageId : "";
+			const emoji = typeof data.emoji === "string" ? data.emoji : "";
+			const actor = typeof data.attribution === "string" ? data.attribution : "someone";
+			if (!rememberEvent(`react:${messageId}:${emoji}:${actor}`)) return;
+
+			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
+			const preview = typeof data.preview === "string" ? data.preview : "";
+			const threadId = ev.threadId ?? messageId;
+
+			emitBoardWake({
+				source: "automation",
+				id: `board-react-${messageId.slice(0, 8)}`,
+				summary: `Board reaction ${emoji} from ${actor} in #${channelSlug}`,
+				body: [
+					`[Board reaction] ${actor} reacted ${emoji} to your message in #${channelSlug}:`,
+					``,
+					preview ? `> ${preview}` : "",
+					``,
+					`Context: channelId=${ev.channelId ?? ""}, threadId=${threadId}, messageId=${messageId}.`,
+					`If this reaction is an acknowledgment (like 👍/✅), no reply is required unless follow-up action is implied.`,
+				].join("\n"),
+				urgent: false,
+				meta: {
+					kind: "board.agent.reaction",
+					channelId: ev.channelId,
+					channelSlug,
+					threadId,
+					messageId,
+					emoji,
+				},
+			});
+			return;
+		}
+
+		if (ev.type === "task.unblocked") {
+			const data = ev.data ?? {};
+			if (!matchesTargets(data.targetAgents)) return;
+
+			const taskId = typeof data.taskId === "string" ? data.taskId : ev.threadId ?? `${ev.timestamp ?? Date.now()}`;
+			if (!rememberEvent(`unblock:${taskId}:${ev.timestamp ?? 0}`)) return;
+
+			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
+			const resolution = typeof data.resolution === "string" ? data.resolution : "Approved / unblocked";
+
+			emitBoardWake({
+				source: "automation",
+				id: `board-unblock-${taskId.slice(0, 8)}`,
+				summary: `Board task unblocked in #${channelSlug}`,
+				body: [
+					`[Board task unblocked] A blocked task you were working on in #${channelSlug} was unblocked:`,
+					``,
+					`Resolution: ${resolution}`,
+					``,
+					`Context: taskId=${taskId}, channelId=${ev.channelId ?? ""}.`,
+					`Re-claim it via \`tasks.claim\` and continue work in the thread.`,
+				].join("\n"),
+				urgent: false,
+				meta: {
+					kind: "board.task.unblocked",
+					channelId: ev.channelId,
+					channelSlug,
+					taskId,
 				},
 			});
 			return;
