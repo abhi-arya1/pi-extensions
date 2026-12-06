@@ -531,72 +531,54 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		if (ev.type === "task.unblocked") {
+		if (ev.type === "agent.prompt_resolved") {
 			const data = ev.data ?? {};
 			if (!matchesTargets(data.targetAgents)) return;
 
-			const taskId = typeof data.taskId === "string" ? data.taskId : ev.threadId ?? `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`unblock:${taskId}:${ev.timestamp ?? 0}`)) return;
+			const promptId = typeof data.promptId === "string" ? data.promptId : `${ev.timestamp ?? Date.now()}`;
+			if (!rememberEvent(`prompt:${promptId}`)) return;
 
 			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const resolution = typeof data.resolution === "string" ? data.resolution : "Approved / unblocked";
+			const title = typeof data.title === "string" ? data.title : "Interactive prompt";
+			const optionId = typeof data.optionId === "string" ? data.optionId : "";
+			const optionLabel = typeof data.optionLabel === "string" ? data.optionLabel : "";
+			const note = typeof data.note === "string" ? data.note : "";
+			const resolvedBy = typeof data.resolvedBy === "string" ? data.resolvedBy : "someone";
+			const threadId = ev.threadId ?? (typeof data.messageId === "string" ? data.messageId : "");
+
+			const choiceLine = [
+				optionLabel ? `Choice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "",
+				note ? `Note: ${note}` : "",
+			]
+				.filter(Boolean)
+				.join("\n");
 
 			emitBoardWake({
 				source: "automation",
-				id: `board-unblock-${taskId.slice(0, 8)}`,
-				summary: `Board task unblocked in #${channelSlug}`,
+				id: `board-prompt-${promptId.slice(0, 8)}`,
+				summary: `Board prompt resolved by ${resolvedBy} in #${channelSlug}`,
 				body: [
-					`[Board task unblocked] A blocked task you were working on in #${channelSlug} was unblocked:`,
+					`[Board prompt resolved] ${resolvedBy} responded to your prompt in #${channelSlug}:`,
 					``,
-					`Resolution: ${resolution}`,
+					`Prompt: ${title}`,
+					choiceLine,
 					``,
-					`Context: taskId=${taskId}, channelId=${ev.channelId ?? ""}.`,
-					`Re-claim it via \`tasks.claim\` and continue work in the thread.`,
+					`Context: promptId=${promptId}, channelId=${ev.channelId ?? ""}, threadId=${threadId}.`,
+					`Continue work based on this response and post updates in-thread via \`board_call\` (\`messages.post\` with \`channel: "${ev.channelId ?? channelSlug}"\`, \`threadId: "${threadId}"\`).`,
 				].join("\n"),
 				urgent: false,
 				meta: {
-					kind: "board.task.unblocked",
+					kind: "board.agent.prompt_resolved",
 					channelId: ev.channelId,
 					channelSlug,
-					taskId,
+					threadId,
+					promptId,
+					optionId,
+					optionLabel,
+					note,
 				},
 			});
 			return;
-		}
-
-		if (ev.type === "task.assigned") {
-			const data = ev.data ?? {};
-			const targetAgentId = typeof data.targetAgentId === "string" ? data.targetAgentId : "";
-			const assignedTo = typeof data.assignedTo === "string" ? data.assignedTo.toLowerCase() : "";
-			const isForMe = targetAgentId === myId || (assignedTo !== "" && assignedTo === myNameLower);
-			if (!isForMe) return;
-
-			const taskId = typeof data.taskId === "string" ? data.taskId : ev.threadId ?? `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`task:${taskId}`)) return;
-
-			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const body = typeof data.body === "string" ? data.body : typeof data.preview === "string" ? data.preview : "";
-
-			emitBoardWake({
-				source: "automation",
-				id: `board-task-${taskId.slice(0, 8)}`,
-				summary: `Board task assigned to ${agentState.name} in #${channelSlug}`,
-				body: [
-					`[Board task assigned] A ready task was assigned to ${agentState.name} in #${channelSlug}:`,
-					``,
-					body,
-					``,
-					`Context: taskId=${taskId}, channelId=${ev.channelId ?? ""}.`,
-					`Claim it via \`board_call\` (\`tasks.claim\` with \`taskId: "${taskId}"\`), post progress replies in the thread, or \`tasks.block\` if human approval/input is needed.`,
-				].join("\n"),
-				urgent: false,
-				meta: {
-					kind: "board.task.assigned",
-					channelId: ev.channelId,
-					channelSlug,
-					taskId,
-				},
-			});
 		}
 	};
 
@@ -873,11 +855,11 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		name: "board_call",
 		label: "Board Action",
 		description:
-			"Call any Board API action (POST /api/actions/:action) directly using this Pi session's Board credentials. Automatically injects `senderAgent` (name, agentId, machine, session, rexUri) on messages.post, messages.react, and tasks.claim when omitted.",
+			"Call any Board API action (POST /api/actions/:action) directly using this Pi session's Board credentials. Automatically injects `senderAgent` (name, agentId, machine, session, rexUri) on messages.post, messages.react, messages.forward, prompts.create, and agents.typing when omitted.",
 		parameters: Type.Object({
 			action: Type.String({
 				description:
-					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, tasks.list, tasks.create, tasks.claim, tasks.heartbeat, tasks.block, tasks.unblock, tasks.complete, schedules.list, schedules.create, search.query, agents.list, emojis.list, artifacts.mine.",
+					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, prompts.create, prompts.list, prompts.resolve, prompts.cancel, activity.list, schedules.list, schedules.create, search.query, agents.list, agents.typing, emojis.list, artifacts.mine.",
 			}),
 			input: Type.Optional(
 				Type.Record(Type.String(), Type.Unknown(), {
@@ -911,7 +893,8 @@ export default function boardExtension(pi: ExtensionAPI): void {
 				if (
 					(params.action === "messages.post" ||
 						params.action === "messages.react" ||
-						params.action === "messages.forward") &&
+						params.action === "messages.forward" ||
+						params.action === "prompts.create") &&
 					!body.senderAgent
 				) {
 					body.senderAgent = {
