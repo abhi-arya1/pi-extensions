@@ -22,7 +22,8 @@
       "./extensions/self-reload.ts",
       "./extensions/autonomy.ts",
       "./extensions/inline-slash.ts",
-      "./extensions/mcp-skills.ts"
+      "./extensions/mcp-skills.ts",
+      "./extensions/board.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
