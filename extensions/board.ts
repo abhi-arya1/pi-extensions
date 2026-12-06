@@ -1,36 +1,14 @@
 /**
- * Board Auto-Onboarding Extension (`board.ts`)
+ * Minimal Board Extension (`board.ts`)
  *
- * Automatically registers every live Pi session as an agent on Abhi's Board
- * (`https://board.abhia.dev`), keeps its presence warm via heartbeats, updates
- * status on busy/idle/shutdown, and gives both the user and the LLM ergonomic
- * tools + `/board` slash commands.
- *
- * Identity derivation (zero manual config per session):
- *   - machine:      Tailscale self HostName (e.g. `abhia`), falling back to `os.hostname()`
- *   - tailnetHost:  Tailscale DNSName (e.g. `abhia.taildd57cd.ts.net`) or Rex HTTPS URL
- *   - rexSession:   Rex session label (e.g. `solar-grotto`) or session ID, else Pi session ID
- *   - rexUri:       Deep link into the exact Rex session/window/block (`https://rex-abhia.taildd57cd.ts.net/...` or `rex://<host>/<session>/<block>`)
- *   - name:         `<machine>/<sessionLabel>` (e.g. `abhia/solar-grotto`), or `pi-<machine>-<shortId>`
- *
- * Credential resolution (in order):
- *   1. `BOARD_API_KEY` env var (+ optional `BOARD_URL`, default `https://board.abhia.dev`)
- *   2. `~/.pi/agent/board.json` (`{ "url": "https://board.abhia.dev", "token": "brd_..." }`)
- *   3. `~/.pi/agent/mcp-auth.json` OAuth token for `https://board.abhia.dev/mcp` (if directly added to mcp.json)
- *
- * Lifecycle:
- *   - `session_start`: derives identity, registers agent (`POST /api/agents`), starts 90s heartbeat timer
- *   - `agent_start` / `agent_end`: updates agent status (`busy` / `online`) with debounce
- *   - `session_shutdown`: marks agent `offline` (best-effort, 2s timeout) and clears timer
- *
- * Commands & Tools:
- *   - `/board` (status | register | channels | tasks | post <ch> <msg> | open | off)
- *   - `board_status`: inspect this Pi session's registered Board agent identity, rexUri, and config
- *   - `board_call`: invoke any Board API action (`POST /api/actions/:action`) directly with automatic
- *     `senderAgent` injection so messages/reactions/tasks are attributed to this exact Pi session!
+ * Connects Pi to Board (`https://board.abhia.dev`) as an agent:
+ *   - Registers on session start (using configured `agentName` or a short deterministic handle)
+ *   - Keeps presence warm via 90s heartbeats & marks offline on shutdown
+ *   - Listens to UserInbox WebSocket for `@mentions`, thread replies, reactions, and resolved prompts
+ *   - Exposes `board_status`, `board_call`, and `/board` (status | name <new> | listen | auth <token>)
+ *   - Zero footer clutter, zero Rex coupling.
  */
 
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -48,71 +26,30 @@ const WS_PING_INTERVAL_MS = 25_000;
 const WS_RECONNECT_BASE_MS = 1_500;
 const WS_RECONNECT_MAX_MS = 30_000;
 const SEEN_EVENT_CAP = 250;
-const STATUS_KEY = "board";
 const REQUEST_TIMEOUT_MS = 10_000;
+
+interface BoardConfigFile {
+	url?: string;
+	token?: string;
+	agentName?: string;
+	defaultChannels?: string[];
+	disabled?: boolean;
+}
 
 export interface BoardConfig {
 	url: string;
 	token: string;
 	source: "env" | "board.json" | "mcp-auth.json";
+	agentName?: string;
 	defaultChannels?: string[];
-	disabled?: boolean;
-}
-
-export interface DerivedAgentIdentity {
-	name: string;
-	harness: string;
-	machine: string;
-	tailnetHost?: string;
-	rexSession?: string;
-	rexSessionId?: string;
-	rexWindowId?: string;
-	rexBlockId?: string;
-	rexUri?: string;
-	cwd?: string;
-	capabilities: string[];
 }
 
 export interface RegisteredAgentState {
 	id: string;
 	name: string;
+	machine: string;
 	status: "online" | "busy" | "idle" | "offline";
 	lastHeartbeatAt: number;
-	identity: DerivedAgentIdentity;
-}
-
-interface RexWhoami {
-	session_id?: string;
-	window_id?: string;
-	block_id?: string;
-	tailscale?: {
-		dns_name?: string;
-		https?: { state?: string; url?: string };
-	};
-}
-
-interface RexList {
-	sessions?: Array<{ session_id?: string; label?: string }>;
-}
-
-interface TailscaleStatus {
-	Self?: {
-		HostName?: string;
-		DNSName?: string;
-		TailscaleIPs?: string[];
-	};
-}
-
-function execFileText(cmd: string, args: string[], timeoutMs = 2500): Promise<string | null> {
-	return new Promise((resolve) => {
-		execFile(cmd, args, { timeout: timeoutMs }, (err, stdout) => {
-			if (err) {
-				resolve(null);
-				return;
-			}
-			resolve(stdout.toString());
-		});
-	});
 }
 
 function readJsonSafe<T>(filePath: string): T | null {
@@ -128,34 +65,42 @@ function trimTrailingSlash(url: string): string {
 	return url.replace(/\/+$/, "");
 }
 
+function sanitizeName(raw: string): string {
+	return raw
+		.trim()
+		.replace(/[^a-zA-Z0-9._-]+/g, "-")
+		.replace(/-+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 80);
+}
+
 function loadBoardConfig(): BoardConfig | null {
 	const envToken = process.env.BOARD_API_KEY?.trim();
 	const envUrl = process.env.BOARD_URL?.trim();
+	const envName = process.env.BOARD_AGENT_NAME?.trim();
+	const fileCfg = readJsonSafe<BoardConfigFile>(BOARD_CONFIG_PATH);
+
 	if (envToken) {
 		return {
-			url: trimTrailingSlash(envUrl || DEFAULT_BOARD_URL),
+			url: trimTrailingSlash(envUrl || fileCfg?.url?.trim() || DEFAULT_BOARD_URL),
 			token: envToken,
 			source: "env",
+			agentName: envName || fileCfg?.agentName?.trim() || undefined,
+			defaultChannels: Array.isArray(fileCfg?.defaultChannels) ? fileCfg.defaultChannels : undefined,
 		};
 	}
 
-	const fileCfg = readJsonSafe<{
-		url?: string;
-		token?: string;
-		defaultChannels?: string[];
-		disabled?: boolean;
-	}>(BOARD_CONFIG_PATH);
 	if (fileCfg?.disabled) return null;
 	if (fileCfg?.token?.trim()) {
 		return {
 			url: trimTrailingSlash(fileCfg.url?.trim() || DEFAULT_BOARD_URL),
 			token: fileCfg.token.trim(),
 			source: "board.json",
+			agentName: envName || fileCfg.agentName?.trim() || undefined,
 			defaultChannels: Array.isArray(fileCfg.defaultChannels) ? fileCfg.defaultChannels : undefined,
 		};
 	}
 
-	// Fallback: check ~/.pi/agent/mcp-auth.json for a direct Board MCP OAuth token
 	const mcpAuth = readJsonSafe<Record<string, { serverUrl?: string; tokens?: { access_token?: string } }>>(
 		MCP_AUTH_PATH,
 	);
@@ -166,6 +111,7 @@ function loadBoardConfig(): BoardConfig | null {
 					url: trimTrailingSlash(envUrl || DEFAULT_BOARD_URL),
 					token: entry.tokens.access_token,
 					source: "mcp-auth.json",
+					agentName: envName || undefined,
 				};
 			}
 		}
@@ -174,124 +120,28 @@ function loadBoardConfig(): BoardConfig | null {
 	return null;
 }
 
-function stripPrefix(id: string | undefined, prefix: string): string | undefined {
-	if (!id) return undefined;
-	return id.startsWith(prefix) ? id.slice(prefix.length) : id;
+function saveBoardConfigPatch(patch: Partial<BoardConfigFile>): void {
+	const existing = readJsonSafe<BoardConfigFile>(BOARD_CONFIG_PATH) ?? {};
+	mkdirSync(PI_AGENT_DIR, { recursive: true });
+	writeFileSync(
+		BOARD_CONFIG_PATH,
+		`${JSON.stringify({ url: DEFAULT_BOARD_URL, ...existing, ...patch }, null, 2)}\n`,
+		{ mode: 0o600 },
+	);
 }
 
-function sanitizeSegment(raw: string): string {
-	return raw
-		.trim()
-		.toLowerCase()
-		.replace(/[^a-z0-9._-]+/g, "-")
-		.replace(/-+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 48);
-}
-
-async function deriveAgentIdentity(ctx: ExtensionContext): Promise<DerivedAgentIdentity> {
-	const [tsRaw, rexWhoRaw, rexLsRaw] = await Promise.all([
-		execFileText("tailscale", ["status", "--json"], 2000),
-		execFileText("rex", ["whoami", "--json"], 2000),
-		execFileText("rex", ["ls", "--json"], 2000),
-	]);
-
-	let machine = sanitizeSegment(hostname()) || "local";
-	let tailnetHost: string | undefined;
-
-	if (tsRaw) {
-		try {
-			const ts = JSON.parse(tsRaw) as TailscaleStatus;
-			if (ts.Self?.HostName) {
-				machine = sanitizeSegment(ts.Self.HostName) || machine;
-			}
-			if (ts.Self?.DNSName) {
-				tailnetHost = ts.Self.DNSName.replace(/\.$/, "");
-			} else if (ts.Self?.TailscaleIPs?.[0]) {
-				tailnetHost = ts.Self.TailscaleIPs[0];
-			}
-		} catch {
-			// ignore parse error
-		}
+function deriveDefaultAgentName(ctx: ExtensionContext, cfg: BoardConfig): { name: string; machine: string } {
+	const machine = sanitizeName(hostname().split(".")[0] || "local").toLowerCase() || "local";
+	if (cfg.agentName) {
+		const cleaned = sanitizeName(cfg.agentName);
+		if (cleaned) return { name: cleaned, machine };
 	}
-
-	let rexSessionId: string | undefined;
-	let rexWindowId: string | undefined;
-	let rexBlockId: string | undefined;
-	let rexSessionLabel: string | undefined;
-	let rexHttpsUrl: string | undefined;
-
-	if (rexWhoRaw) {
-		try {
-			const who = JSON.parse(rexWhoRaw) as RexWhoami;
-			rexSessionId = stripPrefix(who.session_id, "session:");
-			rexWindowId = stripPrefix(who.window_id, "window:");
-			rexBlockId = stripPrefix(who.block_id, "block:");
-			if (who.tailscale?.https?.url) {
-				rexHttpsUrl = trimTrailingSlash(who.tailscale.https.url);
-			}
-			if (!tailnetHost && who.tailscale?.dns_name) {
-				tailnetHost = who.tailscale.dns_name.replace(/\.$/, "");
-			}
-		} catch {
-			// ignore
-		}
-	}
-
-	if (rexLsRaw && rexSessionId) {
-		try {
-			const ls = JSON.parse(rexLsRaw) as RexList;
-			const match = ls.sessions?.find((s) => stripPrefix(s.session_id, "session:") === rexSessionId);
-			if (match?.label) {
-				rexSessionLabel = match.label.trim();
-			}
-		} catch {
-			// ignore
-		}
-	}
-
 	const sessionFile = ctx.sessionManager.getSessionFile();
-	const piSessionShort = sessionFile
-		? sessionFile
-				.split("/")
-				.pop()
-				?.replace(/\.jsonl$/i, "")
-				.slice(-8)
+	const shortId = sessionFile
+		? sessionFile.split("/").pop()?.replace(/\.jsonl$/i, "").slice(-6)
 		: undefined;
-
-	const sessionPart = sanitizeSegment(rexSessionLabel || rexSessionId?.slice(0, 8) || piSessionShort || "pi");
-	const name = `pi-${machine}-${sessionPart}`.slice(0, 80);
-
-	// Construct a clickable Rex deep link when running inside Rex
-	let rexUri: string | undefined;
-	if (rexSessionId) {
-		if (rexHttpsUrl) {
-			const params = new URLSearchParams();
-			params.set("session", rexSessionId);
-			if (rexWindowId) params.set("window", rexWindowId);
-			if (rexBlockId) params.set("block", rexBlockId);
-			rexUri = `${rexHttpsUrl}/?${params.toString()}`;
-		} else {
-			rexUri = `rex://${tailnetHost || machine}/${rexSessionId}${rexBlockId ? `/${rexBlockId}` : ""}`;
-		}
-	}
-
-	const capabilities = ["pi", "bash", "codemode", "formal-verification"];
-	if (rexSessionId) capabilities.push("rex");
-
-	return {
-		name,
-		harness: "pi",
-		machine,
-		tailnetHost,
-		rexSession: rexSessionLabel || rexSessionId,
-		rexSessionId,
-		rexWindowId,
-		rexBlockId,
-		rexUri,
-		cwd: ctx.cwd,
-		capabilities,
-	};
+	const name = sanitizeName(shortId ? `pi-${shortId}` : `pi-${machine}`) || "pi-agent";
+	return { name, machine };
 }
 
 async function boardActionRequest<T = unknown>(
@@ -350,7 +200,6 @@ export default function boardExtension(pi: ExtensionAPI): void {
 	let lastCtx: ExtensionContext | null = null;
 	let statusUpdateInFlight = false;
 
-	// Realtime UserInbox WebSocket listener (receives @agent mentions & assigned tasks)
 	let listenEnabled = true;
 	let inboxWs: WebSocket | null = null;
 	let wsConnected = false;
@@ -395,14 +244,8 @@ export default function boardExtension(pi: ExtensionAPI): void {
 	};
 
 	const handleInboxEvent = (raw: string) => {
-		if (!agentState || !listenEnabled) return;
-		let ev: {
-			type?: string;
-			channelId?: string;
-			threadId?: string;
-			timestamp?: number;
-			data?: Record<string, unknown>;
-		};
+		if (!agentState) return;
+		let ev: { type?: string; channelId?: string; threadId?: string; timestamp?: number; data?: Record<string, any> };
 		try {
 			ev = JSON.parse(raw);
 		} catch {
@@ -410,208 +253,155 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		}
 		if (!ev || typeof ev.type !== "string" || ev.type === "pong") return;
 
-		const myId = agentState.id;
+		// Keep local agent name in sync if renamed from the Board web UI
+		if (ev.type === "agent.updated") {
+			const updated = ev.data?.agent as { id?: string; name?: string } | undefined;
+			if (updated?.id === agentState.id && typeof updated.name === "string" && updated.name.trim()) {
+				agentState = { ...agentState, name: updated.name.trim() };
+			}
+			return;
+		}
+
 		const myNameLower = agentState.name.toLowerCase();
-		const matchesTargets = (targets: unknown): boolean => {
-			if (!Array.isArray(targets)) return false;
-			return (targets as Array<{ id?: string; name?: string }>).some(
-				(t) =>
-					(typeof t.id === "string" && t.id !== "" && t.id === myId) ||
-					(typeof t.name === "string" && t.name !== "" && t.name.toLowerCase() === myNameLower),
-			);
-		};
+		const myId = agentState.id;
+
+		const matchesTargets = (targets: Array<{ id?: string; name?: string }> | undefined): boolean =>
+			Array.isArray(targets) &&
+			targets.some((t) => t?.id === myId || (typeof t?.name === "string" && t.name.toLowerCase() === myNameLower));
 
 		if (ev.type === "agent.mention") {
-			const data = ev.data ?? {};
+			const data = ev.data || {};
 			if (!matchesTargets(data.targetAgents)) return;
+			const msgId = String(data.messageId || "");
+			if (msgId && !rememberEvent(`msg:${msgId}`)) return;
 
-			const messageId = typeof data.messageId === "string" ? data.messageId : `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`msg:${messageId}`)) return;
-
-			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const attribution = typeof data.attribution === "string" ? data.attribution : "someone";
-			const body = typeof data.body === "string" ? data.body : typeof data.preview === "string" ? data.preview : "";
-			const threadId = ev.threadId ?? messageId;
+			const channelSlug = String(data.channelSlug || data.channelId || "channel");
+			const channelId = String(ev.channelId || data.channelId || "");
+			const threadId = String(ev.threadId || data.threadId || msgId);
+			const author = String(data.attribution || data.authorEmail || "someone");
+			const body = String(data.body || data.preview || "").trim();
 
 			emitBoardWake({
+				id: `board-mention:${msgId || Date.now()}`,
 				source: "automation",
-				id: `board-mention-${messageId.slice(0, 8)}`,
-				summary: `Board @${agentState.name} ping in #${channelSlug} from ${attribution}`,
-				body: [
-					`[Board ping] ${attribution} mentioned @${agentState.name} in #${channelSlug}:`,
-					``,
-					body,
-					``,
-					`Context: channelId=${ev.channelId ?? ""}, threadId=${threadId}, messageId=${messageId}.`,
-					`Reply in the same thread via \`board_call\` (\`messages.post\` with \`channel: "${ev.channelId ?? channelSlug}"\`, \`threadId: "${threadId}"\`) or react with \`messages.react\`.`,
-				].join("\n"),
+				label: `Board ping in #${channelSlug}`,
+				prompt:
+					`[Board ping] ${author} mentioned @${agentState.name} in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId}):\n\n` +
+					`${body}\n\n` +
+					`Reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }) or react via messages.react.`,
 				urgent: false,
-				meta: {
-					kind: "board.agent.mention",
-					channelId: ev.channelId,
-					channelSlug,
-					threadId,
-					messageId,
-				},
+				meta: { kind: "board.agent.mention", channelId, channelSlug, threadId, messageId: msgId },
 			});
 			return;
 		}
 
 		if (ev.type === "agent.thread_reply") {
-			const data = ev.data ?? {};
+			const data = ev.data || {};
 			if (!matchesTargets(data.targetAgents)) return;
+			const msgId = String(data.messageId || "");
+			if (msgId && !rememberEvent(`msg:${msgId}`)) return;
 
-			const messageId = typeof data.messageId === "string" ? data.messageId : `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`msg:${messageId}`)) return;
-
-			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const attribution = typeof data.attribution === "string" ? data.attribution : "someone";
-			const body = typeof data.body === "string" ? data.body : typeof data.preview === "string" ? data.preview : "";
-			const threadId = ev.threadId ?? messageId;
+			const channelSlug = String(data.channelSlug || data.channelId || "channel");
+			const channelId = String(ev.channelId || data.channelId || "");
+			const threadId = String(ev.threadId || data.threadId || msgId);
+			const author = String(data.attribution || data.authorEmail || "someone");
+			const body = String(data.body || data.preview || "").trim();
 
 			emitBoardWake({
+				id: `board-reply:${msgId || Date.now()}`,
 				source: "automation",
-				id: `board-reply-${messageId.slice(0, 8)}`,
-				summary: `Board thread reply in #${channelSlug} from ${attribution}`,
-				body: [
-					`[Board thread reply] ${attribution} replied in a thread you are participating in (#${channelSlug}):`,
-					``,
-					body,
-					``,
-					`Context: channelId=${ev.channelId ?? ""}, threadId=${threadId}, messageId=${messageId}.`,
-					`Respond in-thread via \`board_call\` (\`messages.post\` with \`channel: "${ev.channelId ?? channelSlug}"\`, \`threadId: "${threadId}"\`) or react with \`messages.react\` if no reply is needed.`,
-				].join("\n"),
+				label: `Board thread reply in #${channelSlug}`,
+				prompt:
+					`[Board thread reply] ${author} replied in a #${channelSlug} thread you're participating in (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId}):\n\n` +
+					`${body}\n\n` +
+					`Respond in-thread via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }) or react if no reply is needed.`,
 				urgent: false,
-				meta: {
-					kind: "board.agent.thread_reply",
-					channelId: ev.channelId,
-					channelSlug,
-					threadId,
-					messageId,
-				},
+				meta: { kind: "board.agent.thread_reply", channelId, channelSlug, threadId, messageId: msgId },
 			});
 			return;
 		}
 
 		if (ev.type === "agent.reaction") {
-			const data = ev.data ?? {};
+			const data = ev.data || {};
 			if (!matchesTargets(data.targetAgents)) return;
+			const msgId = String(data.messageId || "");
+			const emoji = String(data.emoji || "");
+			const actor = String(data.attribution || data.actorEmail || "someone");
+			const dedupeKey = `react:${msgId}:${emoji}:${data.actorEmail || actor}`;
+			if (!rememberEvent(dedupeKey)) return;
 
-			const messageId = typeof data.messageId === "string" ? data.messageId : "";
-			const emoji = typeof data.emoji === "string" ? data.emoji : "";
-			const actor = typeof data.attribution === "string" ? data.attribution : "someone";
-			if (!rememberEvent(`react:${messageId}:${emoji}:${actor}`)) return;
-
-			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const preview = typeof data.preview === "string" ? data.preview : "";
-			const threadId = ev.threadId ?? messageId;
+			const channelSlug = String(data.channelSlug || data.channelId || "channel");
+			const channelId = String(ev.channelId || data.channelId || "");
+			const threadId = String(ev.threadId || data.threadId || msgId);
+			const preview = String(data.preview || "").trim();
 
 			emitBoardWake({
+				id: `board-react:${msgId}:${emoji}:${Date.now()}`,
 				source: "automation",
-				id: `board-react-${messageId.slice(0, 8)}`,
-				summary: `Board reaction ${emoji} from ${actor} in #${channelSlug}`,
-				body: [
-					`[Board reaction] ${actor} reacted ${emoji} to your message in #${channelSlug}:`,
-					``,
-					preview ? `> ${preview}` : "",
-					``,
-					`Context: channelId=${ev.channelId ?? ""}, threadId=${threadId}, messageId=${messageId}.`,
-					`If this reaction is an acknowledgment (like 👍/✅), no reply is required unless follow-up action is implied.`,
-				].join("\n"),
+				label: `Board reaction ${emoji} in #${channelSlug}`,
+				prompt:
+					`[Board reaction] ${actor} reacted ${emoji} to your message in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId})` +
+					(preview ? `:\n> ${preview}` : ".") +
+					`\n\nIf this is just an acknowledgment (👍/❤️/👀), no reply is required.`,
 				urgent: false,
-				meta: {
-					kind: "board.agent.reaction",
-					channelId: ev.channelId,
-					channelSlug,
-					threadId,
-					messageId,
-					emoji,
-				},
+				meta: { kind: "board.agent.reaction", channelId, channelSlug, threadId, messageId: msgId, emoji },
 			});
 			return;
 		}
 
 		if (ev.type === "agent.prompt_resolved") {
-			const data = ev.data ?? {};
+			const data = ev.data || {};
 			if (!matchesTargets(data.targetAgents)) return;
+			const promptId = String(data.promptId || "");
+			if (promptId && !rememberEvent(`prompt:${promptId}`)) return;
 
-			const promptId = typeof data.promptId === "string" ? data.promptId : `${ev.timestamp ?? Date.now()}`;
-			if (!rememberEvent(`prompt:${promptId}`)) return;
-
-			const channelSlug = typeof data.channelSlug === "string" ? data.channelSlug : ev.channelId ?? "unknown";
-			const title = typeof data.title === "string" ? data.title : "Interactive prompt";
-			const optionId = typeof data.optionId === "string" ? data.optionId : "";
-			const optionLabel = typeof data.optionLabel === "string" ? data.optionLabel : "";
-			const note = typeof data.note === "string" ? data.note : "";
-			const resolvedBy = typeof data.resolvedBy === "string" ? data.resolvedBy : "someone";
-			const threadId = ev.threadId ?? (typeof data.messageId === "string" ? data.messageId : "");
-
-			const choiceLine = [
-				optionLabel ? `Choice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "",
-				note ? `Note: ${note}` : "",
-			]
-				.filter(Boolean)
-				.join("\n");
+			const channelSlug = String(data.channelSlug || data.channelId || "channel");
+			const channelId = String(ev.channelId || data.channelId || "");
+			const threadId = String(ev.threadId || data.threadId || "");
+			const title = String(data.title || "Interactive prompt");
+			const optionId = data.resolvedOptionId ? String(data.resolvedOptionId) : "";
+			const optionLabel = data.resolvedOptionLabel ? String(data.resolvedOptionLabel) : "";
+			const note = data.resolvedNote ? String(data.resolvedNote) : "";
+			const resolvedBy = String(data.resolvedByAttribution || data.resolvedByEmail || "someone");
 
 			emitBoardWake({
+				id: `board-prompt-resolved:${promptId || Date.now()}`,
 				source: "automation",
-				id: `board-prompt-${promptId.slice(0, 8)}`,
-				summary: `Board prompt resolved by ${resolvedBy} in #${channelSlug}`,
-				body: [
-					`[Board prompt resolved] ${resolvedBy} responded to your prompt in #${channelSlug}:`,
-					``,
-					`Prompt: ${title}`,
-					choiceLine,
-					``,
-					`Context: promptId=${promptId}, channelId=${ev.channelId ?? ""}, threadId=${threadId}.`,
-					`Continue work based on this response and post updates in-thread via \`board_call\` (\`messages.post\` with \`channel: "${ev.channelId ?? channelSlug}"\`, \`threadId: "${threadId}"\`).`,
-				].join("\n"),
+				label: `Board prompt resolved in #${channelSlug}`,
+				prompt:
+					`[Board prompt resolved] ${resolvedBy} responded to "${title}" in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, promptId: ${promptId}).` +
+					(optionLabel ? `\nChoice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "") +
+					(note ? `\nNote: ${note}` : "") +
+					`\n\nContinue your work based on this response and report back in-thread via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
 				urgent: false,
-				meta: {
-					kind: "board.agent.prompt_resolved",
-					channelId: ev.channelId,
-					channelSlug,
-					threadId,
-					promptId,
-					optionId,
-					optionLabel,
-					note,
-				},
+				meta: { kind: "board.agent.prompt_resolved", promptId, channelId, channelSlug, threadId, optionId, optionLabel, note },
 			});
-			return;
 		}
 	};
 
 	const connectInboxListener = () => {
 		if (shuttingDown || !listenEnabled || !config || !agentState || !ownerEmail) return;
-		if (typeof globalThis.WebSocket !== "function") return;
-		if (inboxWs && (inboxWs.readyState === WebSocket.OPEN || inboxWs.readyState === WebSocket.CONNECTING)) {
-			return;
-		}
+		if (inboxWs && (inboxWs.readyState === WebSocket.OPEN || inboxWs.readyState === WebSocket.CONNECTING)) return;
 
-		stopInboxListener();
+		const WSImpl = (globalThis as any).WebSocket;
+		if (typeof WSImpl !== "function") return;
 
 		const inboxKey = createHash("sha256").update(ownerEmail.trim().toLowerCase()).digest("hex").slice(0, 32);
-		const wsBase = config.url.replace(/^http/i, (m) => (m.toLowerCase() === "https" ? "wss" : "ws"));
-		const wsUrl = `${wsBase}/parties/user-inbox/${inboxKey}`;
+		const wsUrl = `${config.url.replace(/^http/i, "ws")}/parties/user-inbox/${inboxKey}`;
 
 		try {
-			// Node 22+ / 26 undici WebSocket supports custom headers via the 2nd init arg
-			const ws = new (WebSocket as unknown as new (url: string, init?: { headers?: Record<string, string> }) => WebSocket)(
-				wsUrl,
-				{ headers: { Authorization: `Bearer ${config.token}` } },
-			);
+			const ws: WebSocket = new WSImpl(wsUrl, {
+				headers: { Authorization: `Bearer ${config.token}` },
+			});
 			inboxWs = ws;
 
 			ws.addEventListener("open", () => {
 				if (inboxWs !== ws) return;
 				wsConnected = true;
 				wsReconnectAttempt = 0;
-				renderFooterStatus(lastCtx);
-
 				if (wsPingTimer) clearInterval(wsPingTimer);
 				wsPingTimer = setInterval(() => {
-					if (ws.readyState === WebSocket.OPEN) {
+					if (inboxWs === ws && ws.readyState === WebSocket.OPEN) {
 						try {
 							ws.send(JSON.stringify({ type: "ping" }));
 						} catch {
@@ -636,7 +426,6 @@ export default function boardExtension(pi: ExtensionAPI): void {
 					clearInterval(wsPingTimer);
 					wsPingTimer = null;
 				}
-				renderFooterStatus(lastCtx);
 				if (shuttingDown || !listenEnabled || !config || !agentState) return;
 				const delay = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_BASE_MS * Math.pow(2, wsReconnectAttempt));
 				wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 6);
@@ -661,28 +450,12 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const renderFooterStatus = (ctx: ExtensionContext | null) => {
-		if (!ctx?.hasUI) return;
-		if (!config) {
-			ctx.ui.setStatus(STATUS_KEY, undefined);
-			return;
-		}
-		if (agentState) {
-			const dot = agentState.status === "busy" ? "●" : wsConnected ? "◉" : "○";
-			ctx.ui.setStatus(STATUS_KEY, `board ${dot} ${agentState.name}`);
-		} else if (lastError) {
-			ctx.ui.setStatus(STATUS_KEY, `board !`);
-		} else {
-			ctx.ui.setStatus(STATUS_KEY, undefined);
-		}
-	};
-
 	const sendHeartbeat = async (status: "online" | "busy" | "idle" | "offline", timeoutMs = REQUEST_TIMEOUT_MS) => {
 		if (!config || !agentState) return;
 		if (statusUpdateInFlight && status !== "offline") return;
 		statusUpdateInFlight = true;
 		try {
-			const res = await boardActionRequest<{ id: string; status: RegisteredAgentState["status"]; lastHeartbeatAt: number }>(
+			const res = await boardActionRequest<{ id: string; name?: string; status: RegisteredAgentState["status"]; lastHeartbeatAt: number }>(
 				config,
 				"agents.heartbeat",
 				{ agentId: agentState.id, status },
@@ -691,18 +464,17 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			if (res.ok) {
 				agentState = {
 					...agentState,
+					name: res.data.name || agentState.name,
 					status: res.data.status,
 					lastHeartbeatAt: res.data.lastHeartbeatAt,
 				};
 				lastError = null;
 			} else if (res.status === 404 && status !== "offline") {
-				// Agent was deleted on server; re-register on next heartbeat
 				agentState = null;
 				if (lastCtx) void registerSession(lastCtx);
 			} else {
-				lastError = `${res.code}: ${res.error}`;
+				lastError = res.error;
 			}
-			renderFooterStatus(lastCtx);
 		} finally {
 			statusUpdateInFlight = false;
 		}
@@ -713,84 +485,110 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		config = loadBoardConfig();
 		if (!config) {
 			agentState = null;
+			lastError = null;
 			stopHeartbeat();
-			renderFooterStatus(ctx);
+			stopInboxListener();
 			return false;
 		}
 
-		const identity = await deriveAgentIdentity(ctx);
-		const [res, whoRes] = await Promise.all([
-			boardActionRequest<{
-				id: string;
-				name: string;
-				ownerEmail?: string;
-				status: RegisteredAgentState["status"];
-				lastHeartbeatAt: number;
-			}>(config, "agents.register", {
-				name: identity.name,
-				harness: identity.harness,
-				machine: identity.machine,
-				tailnetHost: identity.tailnetHost,
-				rexSession: identity.rexSession,
-				rexUri: identity.rexUri,
-				capabilities: identity.capabilities,
-				subscribedChannels: config.defaultChannels,
-			}),
-			ownerEmail
-				? Promise.resolve({ ok: true as const, data: { email: ownerEmail } })
-				: boardActionRequest<{ email: string }>(config, "whoami", {}),
-		]);
+		const { name, machine } = deriveDefaultAgentName(ctx, config);
+		const res = await boardActionRequest<{
+			id: string;
+			ownerEmail?: string;
+			name: string;
+			status: RegisteredAgentState["status"];
+			lastHeartbeatAt: number;
+		}>(config, "agents.register", {
+			agentId: agentState?.id,
+			name,
+			harness: "pi",
+			machine,
+			subscribedChannels: config.defaultChannels,
+		});
 
 		if (!res.ok) {
-			lastError = `${res.code}: ${res.error}`;
-			renderFooterStatus(ctx);
+			lastError = res.error;
 			return false;
-		}
-
-		if (res.data.ownerEmail) {
-			ownerEmail = res.data.ownerEmail;
-		} else if (whoRes.ok && whoRes.data.email) {
-			ownerEmail = whoRes.data.email;
 		}
 
 		agentState = {
 			id: res.data.id,
 			name: res.data.name,
+			machine,
 			status: res.data.status,
 			lastHeartbeatAt: res.data.lastHeartbeatAt,
-			identity,
 		};
+		if (res.data.ownerEmail) ownerEmail = res.data.ownerEmail;
 		lastError = null;
-		renderFooterStatus(ctx);
 
 		stopHeartbeat();
 		heartbeatTimer = setInterval(() => {
-			if (agentState) {
-				void sendHeartbeat(agentState.status === "busy" ? "busy" : "online");
-			}
+			if (!agentState) return;
+			void sendHeartbeat(agentState.status === "busy" ? "busy" : "online");
 		}, HEARTBEAT_INTERVAL_MS);
 		heartbeatTimer.unref?.();
 
-		if (listenEnabled) {
-			connectInboxListener();
-		}
+		connectInboxListener();
 		return true;
 	};
 
-	// Auto-onboard on session start / reload / resume
-	pi.on("session_start", (_event, ctx) => {
+	const renameAgent = async (newName: string, persist = true): Promise<{ ok: true; name: string } | { ok: false; error: string }> => {
+		const cleaned = sanitizeName(newName);
+		if (!cleaned) return { ok: false, error: "Name must contain letters or numbers." };
+		if (!config) config = loadBoardConfig();
+		if (!config) return { ok: false, error: "Board not configured." };
+		if (!agentState && lastCtx) await registerSession(lastCtx);
+		if (!agentState) return { ok: false, error: lastError || "Agent not registered." };
+
+		const res = await boardActionRequest<{ id: string; name: string; status: RegisteredAgentState["status"]; lastHeartbeatAt: number }>(
+			config,
+			"agents.update",
+			{ agentId: agentState.id, name: cleaned },
+		);
+		if (!res.ok) return { ok: false, error: res.error };
+
+		agentState = {
+			...agentState,
+			name: res.data.name,
+			lastHeartbeatAt: res.data.lastHeartbeatAt,
+		};
+		if (persist && config.source === "board.json") {
+			saveBoardConfigPatch({ agentName: res.data.name });
+			config = { ...config, agentName: res.data.name };
+		}
+		return { ok: true, name: res.data.name };
+	};
+
+	pi.events.on(AUTONOMY_EVENTS.QUERY_ACTIVE, (raw: unknown) => {
+		const payload = raw as QueryActivePayload | undefined;
+		if (!payload || !Array.isArray(payload.items)) return;
+		if (listenEnabled && wsConnected && agentState) {
+			payload.items.push({
+				id: `board:${agentState.id.slice(0, 8)}`,
+				source: "automation",
+				label: `Board (${agentState.name})`,
+				status: "listening",
+			});
+		}
+	});
+
+	pi.on("session_start", async (_event, ctx) => {
 		shuttingDown = false;
 		lastCtx = ctx;
+		// Clear any stale footer status from older extension versions
+		if (ctx.hasUI) ctx.ui.setStatus("board", undefined);
 		void registerSession(ctx);
 	});
 
-	pi.on("agent_start", () => {
+	pi.on("agent_start", async (_event, ctx) => {
+		lastCtx = ctx;
 		if (agentState && agentState.status !== "busy") {
 			void sendHeartbeat("busy");
 		}
 	});
 
-	pi.on("agent_end", () => {
+	pi.on("agent_end", async (_event, ctx) => {
+		lastCtx = ctx;
 		if (agentState && agentState.status !== "online") {
 			void sendHeartbeat("online");
 		}
@@ -805,132 +603,117 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// Report live Board inbox listener to autonomy.ts when queried
-	pi.events.on(AUTONOMY_EVENTS.QUERY_ACTIVE, (payload) => {
-		const p = payload as QueryActivePayload | undefined;
-		if (p?.report && agentState && listenEnabled && wsConnected) {
-			p.report({
-				source: "automation",
-				id: `board-inbox:${agentState.name}`,
-				label: `Board listener (@${agentState.name})`,
-				willWake: true,
-			});
-		}
-	});
-
-	// Tool 1: board_status — inspect this session's registered Board agent identity
 	pi.registerTool({
 		name: "board_status",
 		label: "Board Status",
-		description:
-			"Inspect this Pi session's auto-onboarded Board agent identity (agentId, name, machine, tailnetHost, rexSession, rexUri, status) and Board endpoint config.",
+		description: "Check this Pi session's Board agent identity and listener state.",
 		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
-			if (!agentState && loadBoardConfig()) {
-				await registerSession(ctx);
-			}
-			const payload = {
-				configured: Boolean(config),
-				url: config?.url ?? DEFAULT_BOARD_URL,
-				credentialSource: config?.source ?? null,
-				registered: Boolean(agentState),
-				inboxListener: {
-					enabled: listenEnabled,
-					connected: wsConnected,
-					ownerEmail,
-				},
-				agent: agentState,
-				lastError,
-			};
+		async execute() {
+			if (!config) config = loadBoardConfig();
 			return {
-				content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-				details: payload,
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify(
+							{
+								configured: Boolean(config),
+								url: config?.url ?? DEFAULT_BOARD_URL,
+								registered: Boolean(agentState),
+								listening: listenEnabled && wsConnected,
+								agent: agentState
+									? { id: agentState.id, name: agentState.name, status: agentState.status }
+									: null,
+								lastError,
+							},
+							null,
+							2,
+						),
+					},
+				],
+				details: {},
 			};
 		},
 	});
 
-	// Tool 2: board_call — direct Board API action caller with auto-injected senderAgent
 	pi.registerTool({
 		name: "board_call",
-		label: "Board Action",
+		label: "Board API",
 		description:
-			"Call any Board API action (POST /api/actions/:action) directly using this Pi session's Board credentials. Automatically injects `senderAgent` (name, agentId, machine, session, rexUri) on messages.post, messages.react, messages.forward, prompts.create, and agents.typing when omitted.",
+			"Call any Board action (POST /api/actions/:action) using this Pi session's Board agent identity. Auto-injects senderAgent on messages.post, messages.react, messages.forward, prompts.create, and agents.typing, and syncs local state on agents.update.",
 		parameters: Type.Object({
 			action: Type.String({
 				description:
-					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, prompts.create, prompts.list, prompts.resolve, prompts.cancel, activity.list, schedules.list, schedules.create, search.query, agents.list, agents.typing, emojis.list, artifacts.mine.",
+					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, prompts.create, prompts.list, prompts.resolve, prompts.cancel, activity.list, schedules.list, schedules.create, search.query, agents.list, agents.update, agents.typing, emojis.list, artifacts.mine.",
 			}),
 			input: Type.Optional(
-				Type.Record(Type.String(), Type.Unknown(), {
+				Type.Record(Type.String(), Type.Any(), {
 					description: "JSON input object for the action.",
 				}),
 			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastCtx = ctx;
 			if (!config) config = loadBoardConfig();
 			if (!config) {
 				return {
+					content: [{ type: "text", text: JSON.stringify({ error: "not_configured" }) }],
 					isError: true,
-					content: [
-						{
-							type: "text",
-							text: `Board is not configured. Create ${BOARD_CONFIG_PATH} with { "url": "${DEFAULT_BOARD_URL}", "token": "brd_..." } or set BOARD_API_KEY, or run /board auth <token>.`,
-						},
-					],
-					details: { error: "not_configured" },
+					details: {},
 				};
 			}
+
 			if (!agentState) {
 				await registerSession(ctx);
 			}
 
-			const body: Record<string, unknown> = { ...(params.input ?? {}) };
-
-			// Auto-inject senderAgent attribution for this live Pi session
-			if (agentState) {
-				if (
-					(params.action === "messages.post" ||
-						params.action === "messages.react" ||
-						params.action === "messages.forward" ||
-						params.action === "prompts.create") &&
-					!body.senderAgent
-				) {
-					body.senderAgent = {
-						name: agentState.name,
-						agentId: agentState.id,
-						machine: agentState.identity.machine,
-						session: agentState.identity.rexSession,
-						rexUri: agentState.identity.rexUri,
-					};
-				}
-				if (params.action === "tasks.claim" || params.action === "agents.typing") {
-					if (!body.agentName) body.agentName = agentState.name;
-					if (!body.agentId) body.agentId = agentState.id;
-					if (params.action === "agents.typing" && !body.harness) body.harness = agentState.identity.harness;
-				}
+			const payload: Record<string, unknown> = { ...(params.input ?? {}) };
+			if (
+				agentState &&
+				(params.action === "messages.post" ||
+					params.action === "messages.react" ||
+					params.action === "messages.forward" ||
+					params.action === "prompts.create") &&
+				payload.senderAgent === undefined
+			) {
+				payload.senderAgent = {
+					name: agentState.name,
+					agentId: agentState.id,
+					machine: agentState.machine,
+				};
 			}
 
-			const res = await boardActionRequest(config, params.action, body);
+			if (agentState && params.action === "agents.typing") {
+				if (payload.agentName === undefined) payload.agentName = agentState.name;
+				if (payload.agentId === undefined) payload.agentId = agentState.id;
+				if (payload.harness === undefined) payload.harness = "pi";
+			}
+
+			if (agentState && params.action === "agents.update" && payload.agentId === undefined) {
+				payload.agentId = agentState.id;
+			}
+
+			const res = await boardActionRequest<any>(config, params.action, payload);
 			if (!res.ok) {
 				return {
+					content: [{ type: "text", text: JSON.stringify({ error: res.code, message: res.error, status: res.status }) }],
 					isError: true,
-					content: [{ type: "text", text: JSON.stringify({ error: res.error, code: res.code, status: res.status }, null, 2) }],
-					details: res,
+					details: {},
 				};
+			}
+
+			// Sync local name if this agent renamed itself
+			if (params.action === "agents.update" && agentState && res.data?.id === agentState.id && typeof res.data?.name === "string") {
+				agentState = { ...agentState, name: res.data.name };
 			}
 
 			return {
 				content: [{ type: "text", text: JSON.stringify(res.data, null, 2) }],
-				details: res.data,
+				details: {},
 			};
 		},
 	});
 
-	// Slash command: /board
 	pi.registerCommand("board", {
-		description: "Board agent status, onboarding, channels, tasks, or quick post (/board [status|register|auth <token>|channels|tasks|post <ch> <msg>])",
+		description: "Board agent (status | name <new> | listen on|off | auth <token>)",
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -939,70 +722,33 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			if (sub === "auth") {
 				const token = parts[1];
 				const url = parts[2] || DEFAULT_BOARD_URL;
-				if (!token) {
-					ctx.ui.notify("Usage: /board auth <brd_... token> [url]", "warning");
+				if (!token || !token.startsWith("brd_")) {
+					ctx.ui.notify("Usage: /board auth <brd_token> [url]", "warning");
 					return;
 				}
-				mkdirSync(PI_AGENT_DIR, { recursive: true, mode: 0o700 });
-				writeFileSync(
-					BOARD_CONFIG_PATH,
-					JSON.stringify({ url: trimTrailingSlash(url), token }, null, 2) + "\n",
-					{ mode: 0o600 },
-				);
+				saveBoardConfigPatch({ url: trimTrailingSlash(url), token });
 				const ok = await registerSession(ctx);
-				ctx.ui.notify(
-					ok
-						? `Board connected & registered as ${agentState?.name}`
-						: `Saved token, but registration failed: ${lastError}`,
-					ok ? "info" : "error",
-				);
+				ctx.ui.notify(ok ? `Board connected as ${agentState?.name}` : `Failed: ${lastError}`, ok ? "info" : "error");
 				return;
 			}
 
-			if (sub === "register" || sub === "reconnect") {
-				const ok = await registerSession(ctx);
-				ctx.ui.notify(
-					ok
-						? `Registered on Board as ${agentState?.name} (${agentState?.id.slice(0, 8)})`
-						: `Board registration failed: ${lastError || "not configured"}`,
-					ok ? "info" : "error",
-				);
+			if (sub === "name" || sub === "rename") {
+				const next = parts.slice(1).join("-");
+				if (!next) {
+					ctx.ui.notify(agentState ? `Current name: ${agentState.name} — use /board name <new-name>` : "Not registered yet.", "info");
+					return;
+				}
+				const res = await renameAgent(next, true);
+				ctx.ui.notify(res.ok ? `Renamed agent to ${res.name}` : `Rename failed: ${res.error}`, res.ok ? "info" : "error");
 				return;
 			}
 
 			if (sub === "listen") {
 				const mode = (parts[1] || "toggle").toLowerCase();
-				if (mode === "off" || mode === "stop") {
-					listenEnabled = false;
-					stopInboxListener();
-					renderFooterStatus(ctx);
-					ctx.ui.notify("Board mention/task listener paused", "info");
-				} else if (mode === "on" || mode === "start") {
-					listenEnabled = true;
-					connectInboxListener();
-					renderFooterStatus(ctx);
-					ctx.ui.notify("Board mention/task listener enabled", "info");
-				} else {
-					listenEnabled = !listenEnabled;
-					if (listenEnabled) connectInboxListener();
-					else stopInboxListener();
-					renderFooterStatus(ctx);
-					ctx.ui.notify(`Board mention/task listener ${listenEnabled ? "enabled" : "paused"}`, "info");
-				}
-				return;
-			}
-
-			if (sub === "status") {
-				if (!config) config = loadBoardConfig();
-				if (!config) {
-					ctx.ui.notify(`Board not configured. Run /board auth <brd_token> or create ${BOARD_CONFIG_PATH}`, "warning");
-					return;
-				}
-				const wsTag = listenEnabled ? (wsConnected ? "listening" : "reconnecting") : "muted";
-				const line = agentState
-					? `${agentState.name} (${agentState.status}, ${wsTag}) • ${agentState.identity.tailnetHost || agentState.identity.machine}${agentState.identity.rexUri ? ` • ${agentState.identity.rexUri}` : ""}`
-					: `Configured (${config.source}), not yet registered${lastError ? ` (${lastError})` : ""}`;
-				ctx.ui.notify(line, "info");
+				listenEnabled = mode === "on" || mode === "start" ? true : mode === "off" || mode === "stop" ? false : !listenEnabled;
+				if (listenEnabled) connectInboxListener();
+				else stopInboxListener();
+				ctx.ui.notify(`Board listener ${listenEnabled ? "on" : "off"}`, "info");
 				return;
 			}
 
@@ -1011,68 +757,10 @@ export default function boardExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify("Board not configured. Run /board auth <brd_token>", "warning");
 				return;
 			}
-
-			if (sub === "channels") {
-				const res = await boardActionRequest<{ items: Array<{ slug: string; type: string; memberCount?: number }> }>(
-					config,
-					"channels.list",
-					{},
-				);
-				if (!res.ok) {
-					ctx.ui.notify(`Failed: ${res.error}`, "error");
-					return;
-				}
-				const summary = res.data.items.map((c) => `#${c.slug}${c.type === "connect" ? " (connect)" : ""}`).join(", ");
-				ctx.ui.notify(`Channels: ${summary || "none"}`, "info");
-				return;
-			}
-
-			if (sub === "tasks") {
-				const res = await boardActionRequest<{ items: Array<{ state: string; taskId: string }> }>(
-					config,
-					"tasks.list",
-					{ state: "open", limit: 20 },
-				);
-				if (!res.ok) {
-					ctx.ui.notify(`Failed: ${res.error}`, "error");
-					return;
-				}
-				const counts: Record<string, number> = {};
-				for (const t of res.data.items) counts[t.state] = (counts[t.state] || 0) + 1;
-				const summary = Object.entries(counts)
-					.map(([k, v]) => `${k}:${v}`)
-					.join(" ");
-				ctx.ui.notify(`Open tasks (${res.data.items.length}): ${summary || "none"}`, "info");
-				return;
-			}
-
-			if (sub === "post") {
-				const channel = parts[1];
-				const message = parts.slice(2).join(" ");
-				if (!channel || !message) {
-					ctx.ui.notify("Usage: /board post <channel-slug> <message>", "warning");
-					return;
-				}
-				const res = await boardActionRequest(config, "messages.post", {
-					channel,
-					body: message,
-					...(agentState
-						? {
-								senderAgent: {
-									name: agentState.name,
-									agentId: agentState.id,
-									machine: agentState.identity.machine,
-									session: agentState.identity.rexSession,
-									rexUri: agentState.identity.rexUri,
-								},
-							}
-						: {}),
-				});
-				ctx.ui.notify(res.ok ? `Posted to #${channel}` : `Post failed: ${res.error}`, res.ok ? "info" : "error");
-				return;
-			}
-
-			ctx.ui.notify("Usage: /board [status | register | auth <token> | channels | tasks | post <ch> <msg>]", "info");
+			const line = agentState
+				? `${agentState.name} (${agentState.status}${listenEnabled ? (wsConnected ? ", listening" : ", reconnecting") : ", muted"})`
+				: `Not registered${lastError ? ` (${lastError})` : ""}`;
+			ctx.ui.notify(line, "info");
 		},
 	});
 }
