@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { AUTONOMY_EVENTS, type WakeSignal } from "../lib/autonomy-signals.ts";
+import { AUTONOMY_EVENTS, type QueryActivePayload, type WakeSignal } from "../lib/autonomy-signals.ts";
 
 /**
  * Minimal Board extension — connects each Pi session to Abhi's Board
@@ -479,11 +479,11 @@ export default function boardExtension(pi: ExtensionAPI) {
 			emitBoardWake({
 				id: `board-mention:${wakeId || messageId || Date.now()}`,
 				source: "automation",
-				label: `Board ping in #${channelSlug}`,
-				prompt:
+				summary: `Board ping in #${channelSlug} from ${attribution}`,
+				body:
 					`[Board ping${suffix}] ${attribution} mentioned @${myName} in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
 					`${body}\n\n` +
-					`Reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
+					`First, immediately acknowledge by reacting 👀 on the message via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }). Then reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
 				urgent: false,
 				meta: { kind: "board.agent.mention", wakeId, channelId, channelSlug, threadId, messageId },
 			});
@@ -496,11 +496,11 @@ export default function boardExtension(pi: ExtensionAPI) {
 			emitBoardWake({
 				id: `board-reply:${wakeId || messageId || Date.now()}`,
 				source: "automation",
-				label: `Board thread reply in #${channelSlug}`,
-				prompt:
+				summary: `Board thread reply in #${channelSlug} from ${attribution}`,
+				body:
 					`[Board thread reply${suffix}] ${attribution} replied in a thread you participated in on #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
 					`${body}\n\n` +
-					`Check if a response is needed; reply via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
+					`If you're picking this up or responding, react 👀 on messageId "${messageId}" via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }) first, then reply via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
 				urgent: false,
 				meta: { kind: "board.agent.thread_reply", wakeId, channelId, channelSlug, threadId, messageId },
 			});
@@ -514,8 +514,8 @@ export default function boardExtension(pi: ExtensionAPI) {
 			emitBoardWake({
 				id: `board-reaction:${wakeId || messageId || Date.now()}:${emoji}`,
 				source: "automation",
-				label: `Board reaction ${emoji} in #${channelSlug}`,
-				prompt:
+				summary: `Board reaction ${emoji} in #${channelSlug} from ${attribution}`,
+				body:
 					`[Board reaction${suffix}] ${attribution} reacted ${emoji} to your message in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
 					`> ${preview}\n\n` +
 					`No reply needed if it's just an acknowledgement (like 👍, ❤️, 👀); act only if the reaction signals an action.`,
@@ -536,8 +536,8 @@ export default function boardExtension(pi: ExtensionAPI) {
 			emitBoardWake({
 				id: `board-prompt-resolved:${wakeId || promptId || Date.now()}`,
 				source: "automation",
-				label: `Board prompt resolved in #${channelSlug}`,
-				prompt:
+				summary: `Board prompt resolved in #${channelSlug}: "${title}"`,
+				body:
 					`[Board prompt resolved${suffix}] ${resolvedBy} responded to "${title}" in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, promptId: ${promptId}).` +
 					(optionLabel ? `\nChoice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "") +
 					(note ? `\nNote: ${note}` : "") +
@@ -961,13 +961,16 @@ export default function boardExtension(pi: ExtensionAPI) {
 	};
 
 	pi.events.on(AUTONOMY_EVENTS.QUERY_ACTIVE, (raw: unknown) => {
-		const reply = raw as { items?: Array<{ kind: string; label: string; detail?: string }> };
-		if (!reply?.items || !agentState || !wsConnected || !listenEnabled) return;
-		reply.items.push({
-			kind: "automation",
-			label: `Board (${agentState.name})`,
-			detail: "listening",
-		});
+		const q = raw as QueryActivePayload | undefined;
+		if (!q || typeof q.report !== "function" || !agentState || !wsConnected || !listenEnabled) return;
+		q.report([
+			{
+				source: "automation",
+				id: `board:${agentState.id}`,
+				label: `Board (${agentState.name})`,
+				willWake: true,
+			},
+		]);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {

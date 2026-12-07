@@ -332,9 +332,21 @@ export default function (pi: ExtensionAPI) {
 
 	// Shared signal bus subscriptions
 	pi.events.on(AUTONOMY_EVENTS.WAKE, (payload: unknown) => {
-		if (!payload || typeof payload !== "object") return;
+		if (!payload || typeof payload !== "object") {
+			console.warn("[autonomy] Ignored malformed wake payload (not an object):", payload);
+			return;
+		}
 		const sig = payload as Partial<WakeSignal>;
-		if (typeof sig.id !== "string" || typeof sig.summary !== "string") return;
+		if (typeof sig.id !== "string" || typeof sig.summary !== "string") {
+			console.warn("[autonomy] Ignored malformed wake payload (missing id or summary):", Object.keys(payload));
+			if (latestCtx?.hasUI) {
+				latestCtx.ui.notify(
+					`Autonomy dropped malformed wake (keys: ${Object.keys(payload).join(", ")})`,
+					"warning",
+				);
+			}
+			return;
+		}
 		enqueueWake({
 			source: sig.source === "automation" ? "automation" : "cmd",
 			id: sig.id,
