@@ -23,7 +23,8 @@
       "./extensions/autonomy.ts",
       "./extensions/inline-slash.ts",
       "./extensions/mcp-skills.ts",
-      "./extensions/board.ts"
+      "./extensions/board.ts",
+      "./extensions/secrets.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
