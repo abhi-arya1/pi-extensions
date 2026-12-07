@@ -4,7 +4,7 @@ import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { AUTONOMY_EVENTS, type WakeSignal } from "../lib/autonomy-events.js";
+import { AUTONOMY_EVENTS, type WakeSignal } from "../lib/autonomy-signals.ts";
 
 /**
  * Minimal Board extension — connects each Pi session to Abhi's Board
