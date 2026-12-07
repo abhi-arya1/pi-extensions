@@ -59,7 +59,7 @@ import { nextCronTime, parseAtTime, parseCron } from "../lib/cron.ts";
 const STATUS_KEY = "active-automations";
 const SESSION_ENTRY_TYPE = "automation-state";
 
-const DEFAULT_NTFY_BASE_URL = "https://ntfy.cloud.abhia.dev";
+const DEFAULT_NTFY_BASE_URL = "https://ntfy.sh";
 const DEFAULT_HTTP_HOST = "127.0.0.1";
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
 const MAX_WAKE_TEXT_CHARS = 8_000;
