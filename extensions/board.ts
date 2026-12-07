@@ -483,7 +483,7 @@ export default function boardExtension(pi: ExtensionAPI) {
 				body:
 					`[Board ping${suffix}] ${attribution} mentioned @${myName} in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
 					`${body}\n\n` +
-					`First, immediately acknowledge by reacting 👀 on the message via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }). When finished, react ✅ on messageId "${messageId}", reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }), and send a Hark notification as needed.`,
+					`First, immediately acknowledge by reacting 👀 on the message via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }). When finished, swap 👀 for ✅ (toggle 👀 off + add ✅ in parallel or codemode) on messageId "${messageId}", reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }), and send a Hark notification as needed.`,
 				urgent: false,
 				meta: { kind: "board.agent.mention", wakeId, channelId, channelSlug, threadId, messageId },
 			});
@@ -500,7 +500,7 @@ export default function boardExtension(pi: ExtensionAPI) {
 				body:
 					`[Board thread reply${suffix}] ${attribution} replied in a thread you participated in on #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
 					`${body}\n\n` +
-					`If you're picking this up or responding, react 👀 on messageId "${messageId}" via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }) first. When finished, react ✅ on messageId "${messageId}", reply via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }), and send a Hark notification as needed.`,
+					`If you're picking this up or responding, react 👀 on messageId "${messageId}" via board_call("messages.react", { messageId: "${messageId}", emoji: "👀" }) first. When finished, swap 👀 for ✅ (toggle 👀 off + add ✅ in parallel or codemode) on messageId "${messageId}", reply via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }), and send a Hark notification as needed.`,
 				urgent: false,
 				meta: { kind: "board.agent.thread_reply", wakeId, channelId, channelSlug, threadId, messageId },
 			});
