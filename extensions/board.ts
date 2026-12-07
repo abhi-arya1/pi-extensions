@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { AUTONOMY_EVENTS, type QueryActivePayload, type WakeSignal } from "../lib/autonomy-signals.ts";
@@ -148,6 +148,13 @@ function deriveDefaultAgentName(ctx: ExtensionContext, cfg: BoardConfig): { name
 	if (cfg.agentName) {
 		const cleaned = sanitizeName(cfg.agentName);
 		if (cleaned) return { name: cleaned, machine };
+	}
+	const cwd = ctx.cwd || process.cwd();
+	const home = homedir();
+	const isHome = cwd === home || cwd === `${home}/`;
+	const folder = !isHome ? sanitizeName(basename(cwd)).toLowerCase() : "";
+	if (folder && folder !== machine) {
+		return { name: sanitizeName(`pi-${folder}`) || "pi-agent", machine };
 	}
 	const sessionFile = ctx.sessionManager.getSessionFile();
 	const shortId = sessionFile
