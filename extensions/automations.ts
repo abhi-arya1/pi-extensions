@@ -7,7 +7,7 @@
  * - `every` : interval in seconds (e.g. 60, 300)
  * - `at`    : one-shot timestamp ("in 15m", "in 1h30m", ISO-8601, epoch ms)
  * - `cron`  : 5-field cron expression + optional IANA timezone
- * - `event` : zero-token push events via ntfy SSE or lazy local 127.0.0.1 HTTP webhook
+ * - `event` : zero-token push events via lazy local 127.0.0.1 HTTP webhook
  *
  * Actions (zero LLM tokens until they decide to wake the agent):
  * - `code`  : QuickJS codemode script (`pi-codemode`) with `tools.bash`, `tools.read`,
@@ -59,7 +59,6 @@ import { nextCronTime, parseAtTime, parseCron } from "../lib/cron.ts";
 const STATUS_KEY = "active-automations";
 const SESSION_ENTRY_TYPE = "automation-state";
 
-const DEFAULT_NTFY_BASE_URL = "https://ntfy.sh";
 const DEFAULT_HTTP_HOST = "127.0.0.1";
 const MAX_HTTP_BODY_BYTES = 256 * 1024;
 const MAX_WAKE_TEXT_CHARS = 8_000;
@@ -68,16 +67,14 @@ const SHELL_TIMEOUT_MS = 30_000;
 const MAX_CONSECUTIVE_ERRORS = 5;
 const SCHEDULER_TICK_MS = 1_000;
 const LEADER_POLL_MS = 10_000;
-const RECONNECT_BACKOFF_MS = [2_000, 5_000, 10_000, 30_000, 60_000];
 
 interface EventsConfigFile {
-	ntfy?: { baseUrl?: string; token?: string };
 	http?: { host?: string; port?: number; secret?: string };
 }
 
 interface IncomingEvent {
 	id: string;
-	transport: "ntfy" | "http";
+	transport: "http";
 	topic: string;
 	event?: string;
 	title?: string;
@@ -88,12 +85,6 @@ interface IncomingEvent {
 	rawText: string;
 }
 
-interface EventRuntime {
-	abortController?: AbortController;
-	reconnectTimer?: ReturnType<typeof setTimeout>;
-	reconnectAttempt: number;
-}
-
 function loadEventsConfig(): EventsConfigFile {
 	const cfgPath = path.join(os.homedir(), ".pi", "agent", "events.json");
 	try {
@@ -102,10 +93,6 @@ function loadEventsConfig(): EventsConfigFile {
 	} catch {
 		return {};
 	}
-}
-
-function resolveNtfyToken(cfg: EventsConfigFile): string | undefined {
-	return process.env.PI_NTFY_TOKEN?.trim() || cfg.ntfy?.token?.trim() || undefined;
 }
 
 function normalizeForHash(text: string): string {
@@ -264,7 +251,6 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	const globalAutos = new Map<string, AutomationRecord>();
 	const inFlight = new Set<string>();
 	const eventQueue = new Map<string, IncomingEvent[]>();
-	const eventRuntimes = new Map<string, EventRuntime>();
 
 	let nextSessionSeq = 1;
 	let isGlobalLeader = false;
@@ -378,12 +364,6 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	}
 
 	function stopEventRuntime(id: string) {
-		const rt = eventRuntimes.get(id);
-		if (rt) {
-			rt.abortController?.abort();
-			if (rt.reconnectTimer) clearTimeout(rt.reconnectTimer);
-			eventRuntimes.delete(id);
-		}
 		eventQueue.delete(id);
 		maybeShutdownHttpServer();
 	}
@@ -553,119 +533,10 @@ export default function automationsExtension(pi: ExtensionAPI) {
 		return matched;
 	}
 
-	function startNtfyStream(rec: AutomationRecord) {
-		if (rec.trigger.type !== "event" || rec.trigger.transport !== "ntfy") return;
-		stopEventRuntime(rec.id);
-
-		const rt: EventRuntime = { reconnectAttempt: 0 };
-		eventRuntimes.set(rec.id, rt);
-
-		const cfg = loadEventsConfig();
-		const baseUrl = (rec.trigger.baseUrl || cfg.ntfy?.baseUrl || DEFAULT_NTFY_BASE_URL).replace(/\/+$/, "");
-		const token = resolveNtfyToken(cfg);
-		const url = `${baseUrl}/${encodeURIComponent(rec.trigger.topic)}/sse`;
-
-		const connect = async () => {
-			if (rec.status !== "active") return;
-			if (rec.scope === "global" && !isGlobalLeader) return;
-			if (eventRuntimes.get(rec.id) !== rt) return;
-
-			const ac = new AbortController();
-			rt.abortController = ac;
-
-			try {
-				const headers: Record<string, string> = { Accept: "text/event-stream" };
-				if (token) headers.Authorization = `Bearer ${token}`;
-
-				const res = await fetch(url, { headers, signal: ac.signal });
-				if (!res.ok || !res.body) {
-					throw new Error(`HTTP ${res.status}`);
-				}
-				rt.reconnectAttempt = 0;
-
-				const reader = res.body.getReader();
-				const decoder = new TextDecoder();
-				let buf = "";
-
-				while (true) {
-					const { value, done } = await reader.read();
-					if (done) break;
-					buf += decoder.decode(value, { stream: true });
-
-					let idx: number;
-					while ((idx = buf.indexOf("\n\n")) !== -1) {
-						const frame = buf.slice(0, idx);
-						buf = buf.slice(idx + 2);
-						const dataLines: string[] = [];
-						for (const line of frame.split("\n")) {
-							if (line.startsWith("data:")) {
-								dataLines.push(line.slice(5).trimStart());
-							}
-						}
-						if (dataLines.length === 0) continue;
-						const rawData = dataLines.join("\n");
-						try {
-							const parsed = JSON.parse(rawData) as Record<string, unknown>;
-							if (parsed.event !== "message") continue;
-							const messageText = typeof parsed.message === "string" ? parsed.message : rawData;
-							let payload: unknown = messageText;
-							let nestedEvent: string | undefined;
-							try {
-								const inner = JSON.parse(messageText);
-								payload = inner;
-								if (inner && typeof inner === "object" && typeof (inner as Record<string, unknown>).event === "string") {
-									nestedEvent = String((inner as Record<string, unknown>).event);
-								}
-							} catch {
-								// plain text message
-							}
-
-							const incoming: IncomingEvent = {
-								id: typeof parsed.id === "string" ? parsed.id : `ntfy-${Date.now()}`,
-								transport: "ntfy",
-								topic: typeof parsed.topic === "string" ? parsed.topic : rec.trigger.topic,
-								event: nestedEvent,
-								title: typeof parsed.title === "string" ? parsed.title : undefined,
-								tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : undefined,
-								priority: typeof parsed.priority === "number" ? parsed.priority : undefined,
-								timestamp:
-									typeof parsed.time === "number"
-										? new Date(parsed.time * 1000).toISOString()
-										: new Date().toISOString(),
-								payload,
-								rawText: messageText,
-							};
-
-							if (matchesEventTrigger(rec, incoming)) {
-								enqueueEventExecution(rec, incoming);
-							}
-						} catch {
-							// skip malformed frame
-						}
-					}
-				}
-			} catch {
-				if (ac.signal.aborted) return;
-			}
-
-			if (rec.status !== "active" || eventRuntimes.get(rec.id) !== rt) return;
-			const delay = RECONNECT_BACKOFF_MS[Math.min(rt.reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)];
-			rt.reconnectAttempt += 1;
-			rt.reconnectTimer = setTimeout(() => void connect(), delay);
-			rt.reconnectTimer.unref?.();
-		};
-
-		void connect();
-	}
-
 	async function ensureEventTransport(rec: AutomationRecord) {
 		if (rec.status !== "active" || rec.trigger.type !== "event") return;
 		if (rec.scope === "global" && !isGlobalLeader) return;
-		if (rec.trigger.transport === "ntfy") {
-			if (!eventRuntimes.has(rec.id)) startNtfyStream(rec);
-		} else {
-			await ensureHttpServer(rec.trigger.port);
-		}
+		await ensureHttpServer(rec.trigger.port);
 	}
 
 	async function executeAutomation(rec: AutomationRecord, incomingEvent?: IncomingEvent): Promise<string> {
@@ -867,9 +738,6 @@ export default function automationsExtension(pi: ExtensionAPI) {
 			}
 
 			if (rec.trigger.type === "event") {
-				if (rec.trigger.transport === "ntfy" && !eventRuntimes.has(rec.id)) {
-					startNtfyStream(rec);
-				}
 				continue;
 			}
 
@@ -936,8 +804,8 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		latestCtx = ctx;
 
-		// Stop any previous runtimes
-		for (const id of [...eventRuntimes.keys()]) stopEventRuntime(id);
+		// Clear previous event queues
+		eventQueue.clear();
 		sessionAutos.clear();
 
 		// Restore session automations from session entries
@@ -980,7 +848,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 			clearInterval(leaderTimer);
 			leaderTimer = undefined;
 		}
-		for (const id of [...eventRuntimes.keys()]) stopEventRuntime(id);
+		eventQueue.clear();
 		if (httpServer) {
 			try {
 				httpServer.close();
@@ -1002,7 +870,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 		name: "automation_create",
 		label: "Automation Create",
 		description:
-			"Create a zero-token background automation that runs a codemode JS script, shell check, or prompt on a schedule (every/at/cron) or push event (ntfy/http), and only wakes the agent when needed. Supports scope='session' (default, survives /reload) or scope='global' (computer-level, persisted in ~/.pi/agent/automations.json).",
+			"Create a zero-token background automation that runs a codemode JS script, shell check, or prompt on a schedule (every/at/cron) or local HTTP webhook event, and only wakes the agent when needed. Supports scope='session' (default, survives /reload) or scope='global' (computer-level, persisted in ~/.pi/agent/automations.json).",
 		parameters: Type.Object({
 			name: Type.String({ description: "Short human-readable name (e.g. 'PR #42 CI check', 'Morning triage')." }),
 			scope: Type.Optional(
@@ -1026,9 +894,8 @@ export default function automationsExtension(pi: ExtensionAPI) {
 				}),
 				Type.Object({
 					type: Type.Literal("event"),
-					transport: Type.Union([Type.Literal("ntfy"), Type.Literal("http")]),
-					topic: Type.String({ description: "ntfy topic or HTTP path ('*' matches any HTTP topic)." }),
-					baseUrl: Type.Optional(Type.String({ description: "Override ntfy base URL." })),
+					transport: Type.Literal("http"),
+					topic: Type.String({ description: "HTTP webhook path under /events/<topic> ('*' matches any topic)." }),
 					port: Type.Optional(Type.Number({ description: "Preferred 127.0.0.1 port for http transport." })),
 					eventFilter: Type.Optional(Type.String({ description: "Optional event name or dotted prefix filter." })),
 					matchRegex: Type.Optional(Type.String({ description: "Optional JS regex on raw event text." })),
@@ -1108,9 +975,8 @@ export default function automationsExtension(pi: ExtensionAPI) {
 				}
 				trigger = {
 					type: "event",
-					transport: params.trigger.transport,
+					transport: "http",
 					topic: params.trigger.topic,
-					baseUrl: params.trigger.baseUrl,
 					port: params.trigger.port,
 					eventFilter: params.trigger.eventFilter,
 					matchRegex: params.trigger.matchRegex,

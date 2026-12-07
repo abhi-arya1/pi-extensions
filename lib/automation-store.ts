@@ -22,9 +22,8 @@ export type AutomationTrigger =
 	| { type: "cron"; expression: string; timeZone?: string }
 	| {
 			type: "event";
-			transport: "ntfy" | "http";
+			transport: "http";
 			topic: string;
-			baseUrl?: string;
 			port?: number;
 			eventFilter?: string;
 			matchRegex?: string;
