@@ -1,29 +1,44 @@
-/**
- * Minimal Board Extension (`board.ts`)
- *
- * Connects Pi to Board (`https://board.abhia.dev`) as an agent.
- * Protocol verified by `specs/BoardAgentConnection.tla` (everystate):
- *   - Coalesced desired-status heartbeats (never drops busy/online transitions)
- *   - Half-open WebSocket detection via pong watchdog (1 missed pong -> force reconnect)
- *   - Jittered exponential backoff with auth-revocation circuit breaker (401/403 halts storm)
- *   - Reconnect catch-up + seenEventIds deduplication (at-most-once wake delivery)
- *   - Zero footer clutter, zero Rex coupling.
- */
-
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { AUTONOMY_EVENTS, type QueryActivePayload, type WakeSignal } from "../lib/autonomy-signals.ts";
+import { AUTONOMY_EVENTS, type WakeSignal } from "../lib/autonomy-events.js";
 
-const PI_AGENT_DIR = process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent");
+/**
+ * Minimal Board extension — connects each Pi session to Abhi's Board
+ * (https://board.abhia.dev) as a native agent.
+ *
+ * Protocol invariants (model-checked in specs/BoardAgentConnection.tla &
+ * specs/BoardDurableWake.tla):
+ *  - Per-session identity persisted via pi.appendEntry("board-agent-session", ...)
+ *    so agentId, renamed agentName, and seenWakeIds survive /reload without
+ *    cross-session clobbering.
+ *  - Durable wake delivery: live WebSocket push + durable server outbox pull
+ *    (GET /api/agents/:id/wakes) on connect, reconnect, and periodic 45s
+ *    reconciliation. Wakes are recorded locally + delivered BEFORE acking
+ *    exact wake IDs (POST /api/agents/:id/wakes/ack), guaranteeing exact-once
+ *    delivery across WS drops, /reload, and crashes.
+ *  - Coalesced status heartbeats: rapid online↔busy changes never drop or race.
+ *  - Pong watchdog: 25s ping, 10s pong deadline → forces reconnect on half-open sockets.
+ *  - 401/403/4001 circuit breaker: stops retrying revoked tokens immediately.
+ *
+ * Config resolution:
+ *  1. Env vars: BOARD_API_KEY, BOARD_URL, BOARD_AGENT_NAME
+ *  2. ~/.pi/agent/board.json ({ url, token, defaultChannels, disabled })
+ *  3. ~/.pi/agent/mcp-auth.json (OAuth token for board.abhia.dev)
+ */
+
+const PI_AGENT_DIR = join(homedir(), ".pi", "agent");
 const BOARD_CONFIG_PATH = join(PI_AGENT_DIR, "board.json");
 const MCP_AUTH_PATH = join(PI_AGENT_DIR, "mcp-auth.json");
 const DEFAULT_BOARD_URL = "https://board.abhia.dev";
 
+const SESSION_ENTRY_TYPE = "board-agent-session";
+
 const HEARTBEAT_INTERVAL_MS = 60_000;
+const WAKE_RECONCILE_INTERVAL_MS = 45_000;
 const WS_PING_INTERVAL_MS = 25_000;
 const WS_PONG_TIMEOUT_MS = 10_000;
 const WS_RECONNECT_BASE_MS = 1_000;
@@ -41,7 +56,7 @@ interface BoardConfigFile {
 	disabled?: boolean;
 }
 
-export interface BoardConfig {
+interface BoardConfig {
 	url: string;
 	token: string;
 	source: "env" | "board.json" | "mcp-auth.json";
@@ -49,14 +64,31 @@ export interface BoardConfig {
 	defaultChannels?: string[];
 }
 
-export type AgentStatus = "online" | "busy" | "idle" | "offline";
+interface PersistedSessionState {
+	agentId?: string;
+	agentName?: string;
+	seenWakeIds?: string[];
+}
 
-export interface RegisteredAgentState {
+interface AgentState {
 	id: string;
 	name: string;
 	machine: string;
-	status: AgentStatus;
+	status: "online" | "busy" | "idle" | "offline";
 	lastHeartbeatAt: number;
+}
+
+interface DurableWakeRecord {
+	id: string;
+	agentId: string;
+	ownerEmail: string;
+	kind: "agent.mention" | "agent.thread_reply" | "agent.reaction" | "agent.prompt_resolved";
+	channelId: string;
+	threadId: string | null;
+	messageId: string | null;
+	payload: Record<string, any>;
+	createdAt: number;
+	ackedAt: number | null;
 }
 
 function readJsonSafe<T>(filePath: string): T | null {
@@ -68,8 +100,8 @@ function readJsonSafe<T>(filePath: string): T | null {
 	}
 }
 
-function trimTrailingSlash(url: string): string {
-	return url.replace(/\/+$/, "");
+function trimTrailingSlash(u: string): string {
+	return u.replace(/\/+$/, "");
 }
 
 function sanitizeName(raw: string): string {
@@ -98,7 +130,7 @@ function loadBoardConfig(): BoardConfig | null {
 			url: trimTrailingSlash(envUrl || fileCfg?.url?.trim() || DEFAULT_BOARD_URL),
 			token: envToken,
 			source: "env",
-			agentName: envName || fileCfg?.agentName?.trim() || undefined,
+			agentName: envName || undefined,
 			defaultChannels: Array.isArray(fileCfg?.defaultChannels) ? fileCfg.defaultChannels : undefined,
 		};
 	}
@@ -109,7 +141,8 @@ function loadBoardConfig(): BoardConfig | null {
 			url: trimTrailingSlash(fileCfg.url?.trim() || DEFAULT_BOARD_URL),
 			token: fileCfg.token.trim(),
 			source: "board.json",
-			agentName: envName || fileCfg.agentName?.trim() || undefined,
+			// Note: envName overrides per-session; fileCfg.agentName is legacy fallback only.
+			agentName: envName || undefined,
 			defaultChannels: Array.isArray(fileCfg?.defaultChannels) ? fileCfg.defaultChannels : undefined,
 		};
 	}
@@ -143,8 +176,49 @@ function saveBoardConfigPatch(patch: Partial<BoardConfigFile>): void {
 	);
 }
 
-function deriveDefaultAgentName(ctx: ExtensionContext, cfg: BoardConfig): { name: string; machine: string } {
+function loadPersistedSessionState(ctx: ExtensionContext): PersistedSessionState {
+	try {
+		const entries = ctx.sessionManager.getEntries() as Array<{
+			type?: string;
+			customType?: string;
+			data?: PersistedSessionState;
+		}>;
+		let merged: PersistedSessionState = {};
+		const seenSet = new Set<string>();
+		for (const entry of entries) {
+			if (entry?.type !== "custom" || entry.customType !== SESSION_ENTRY_TYPE || !entry.data) continue;
+			if (typeof entry.data.agentId === "string" && entry.data.agentId.trim()) {
+				merged.agentId = entry.data.agentId.trim();
+			}
+			if (typeof entry.data.agentName === "string" && entry.data.agentName.trim()) {
+				merged.agentName = entry.data.agentName.trim();
+			}
+			if (Array.isArray(entry.data.seenWakeIds)) {
+				for (const id of entry.data.seenWakeIds) {
+					if (typeof id === "string" && id) seenSet.add(id);
+				}
+			}
+		}
+		if (seenSet.size > 0) {
+			const all = Array.from(seenSet);
+			merged.seenWakeIds = all.slice(-SEEN_EVENT_CAP);
+		}
+		return merged;
+	} catch {
+		return {};
+	}
+}
+
+function deriveDefaultAgentName(
+	ctx: ExtensionContext,
+	cfg: BoardConfig,
+	persisted: PersistedSessionState,
+): { name: string; machine: string } {
 	const machine = sanitizeName(hostname().split(".")[0] || "local").toLowerCase() || "local";
+	if (persisted.agentName) {
+		const cleaned = sanitizeName(persisted.agentName);
+		if (cleaned) return { name: cleaned, machine };
+	}
 	if (cfg.agentName) {
 		const cleaned = sanitizeName(cfg.agentName);
 		if (cleaned) return { name: cleaned, machine };
@@ -157,28 +231,27 @@ function deriveDefaultAgentName(ctx: ExtensionContext, cfg: BoardConfig): { name
 		return { name: sanitizeName(`pi-${folder}`) || "pi-agent", machine };
 	}
 	const sessionFile = ctx.sessionManager.getSessionFile();
-	const shortId = sessionFile
-		? sessionFile.split("/").pop()?.replace(/\.jsonl$/i, "").slice(-6)
-		: undefined;
-	const name = sanitizeName(shortId ? `pi-${shortId}` : `pi-${machine}`) || "pi-agent";
-	return { name, machine };
+	if (sessionFile) {
+		const base = basename(sessionFile).replace(/\.[^.]+$/, "");
+		const suffix = sanitizeName(base.slice(-6)).toLowerCase();
+		if (suffix) return { name: `pi-${suffix}`, machine };
+	}
+	return { name: `pi-${machine}`, machine };
 }
 
 async function boardActionRequest<T = unknown>(
 	cfg: BoardConfig,
 	action: string,
-	input: Record<string, unknown> = {},
-	timeoutMs = REQUEST_TIMEOUT_MS,
+	input: Record<string, unknown>,
 ): Promise<{ ok: true; data: T } | { ok: false; status: number; code: string; error: string }> {
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 	try {
 		const res = await fetch(`${cfg.url}/api/actions/${encodeURIComponent(action)}`, {
 			method: "POST",
 			headers: {
-				Authorization: `Bearer ${cfg.token}`,
 				"Content-Type": "application/json",
-				Accept: "application/json",
+				Authorization: `Bearer ${cfg.token}`,
 			},
 			body: JSON.stringify(input),
 			signal: controller.signal,
@@ -188,14 +261,19 @@ async function boardActionRequest<T = unknown>(
 		try {
 			parsed = text ? JSON.parse(text) : null;
 		} catch {
-			parsed = { error: text };
+			parsed = { error: text.slice(0, 300) };
 		}
 		if (!res.ok) {
 			return {
 				ok: false,
 				status: res.status,
-				code: parsed?.code || `http_${res.status}`,
-				error: parsed?.error || res.statusText || "Request failed",
+				code: typeof parsed?.code === "string" ? parsed.code : `http_${res.status}`,
+				error:
+					typeof parsed?.message === "string"
+						? parsed.message
+						: typeof parsed?.error === "string"
+							? parsed.error
+							: `HTTP ${res.status}`,
 			};
 		}
 		return { ok: true, data: parsed as T };
@@ -211,26 +289,31 @@ async function boardActionRequest<T = unknown>(
 	}
 }
 
-export default function boardExtension(pi: ExtensionAPI): void {
+export default function boardExtension(pi: ExtensionAPI) {
 	let config: BoardConfig | null = null;
-	let agentState: RegisteredAgentState | null = null;
+	let agentState: AgentState | null = null;
 	let ownerEmail: string | null = null;
 	let lastError: string | null = null;
 	let lastCtx: ExtensionContext | null = null;
-
-	// Connection & lifecycle state
 	let shuttingDown = false;
 	let authFailed = false;
+
+	// Single-flight registration + retry
 	let registerInFlight: Promise<boolean> | null = null;
 	let registerRetryTimer: ReturnType<typeof setTimeout> | null = null;
 	let registerRetryAttempt = 0;
 
-	// Coalesced desired-status heartbeat state (BoardAgentConnection.tla: StatusConvergedWhenIdle)
-	let desiredStatus: AgentStatus = "online";
+	// Coalesced heartbeat state (BoardAgentConnection.tla)
+	let desiredStatus: "online" | "busy" | "offline" = "online";
 	let hbInFlight = false;
 	let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-	// WebSocket inbox listener + pong watchdog (BoardAgentConnection.tla: NoZombieHalfOpen, AtMostOnceWake)
+	// Durable wake drain & reconciliation (BoardDurableWake.tla)
+	let wakeReconcileTimer: ReturnType<typeof setInterval> | null = null;
+	let wakeDrainInFlight: Promise<void> | null = null;
+	let lastWakeDrainAt = 0;
+
+	// Inbox WebSocket listener + pong watchdog
 	let listenEnabled = true;
 	let inboxWs: WebSocket | null = null;
 	let wsConnected = false;
@@ -239,16 +322,49 @@ export default function boardExtension(pi: ExtensionAPI): void {
 	let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	let wsReconnectAttempt = 0;
 	let lastConnectedAt = 0;
-	let lastDisconnectedAt = 0;
 	let lastPongAt = 0;
-	const seenEventIds = new Set<string>();
 
-	const rememberEvent = (eventKey: string): boolean => {
+	// Deduplication sets (persisted across /reload via session entries)
+	const seenEventIds = new Set<string>();
+	const pendingPersistSeen: string[] = [];
+	let persistSeenTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const persistSessionIdentity = (extraSeen?: string[]) => {
+		const payload: PersistedSessionState = {};
+		if (agentState?.id) payload.agentId = agentState.id;
+		if (agentState?.name) payload.agentName = agentState.name;
+		if (extraSeen && extraSeen.length > 0) {
+			payload.seenWakeIds = extraSeen.slice(-SEEN_EVENT_CAP);
+		}
+		if (!payload.agentId && !payload.agentName && !payload.seenWakeIds?.length) return;
+		try {
+			pi.appendEntry(SESSION_ENTRY_TYPE, payload);
+		} catch {
+			// Ignore if session manager isn't ready yet
+		}
+	};
+
+	const flushPersistedSeen = () => {
+		if (persistSeenTimer) {
+			clearTimeout(persistSeenTimer);
+			persistSeenTimer = null;
+		}
+		if (pendingPersistSeen.length === 0) return;
+		const batch = pendingPersistSeen.splice(0, pendingPersistSeen.length);
+		persistSessionIdentity(batch);
+	};
+
+	const rememberEvent = (eventKey: string, persist = true): boolean => {
 		if (seenEventIds.has(eventKey)) return false;
 		seenEventIds.add(eventKey);
 		if (seenEventIds.size > SEEN_EVENT_CAP) {
 			const oldest = seenEventIds.values().next().value;
 			if (oldest !== undefined) seenEventIds.delete(oldest);
+		}
+		if (persist) {
+			pendingPersistSeen.push(eventKey);
+			// Persist immediately on wake delivery so /reload or crash never replays it
+			flushPersistedSeen();
 		}
 		return true;
 	};
@@ -264,6 +380,10 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		if (heartbeatTimer) {
 			clearInterval(heartbeatTimer);
 			heartbeatTimer = null;
+		}
+		if (wakeReconcileTimer) {
+			clearInterval(wakeReconcileTimer);
+			wakeReconcileTimer = null;
 		}
 	};
 
@@ -296,6 +416,197 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		pi.events.emit(AUTONOMY_EVENTS.WAKE, signal);
 	};
 
+	const ackWakeIds = async (wakeIds: string[]) => {
+		if (!config || !agentState || wakeIds.length === 0) return;
+		await boardActionRequest(config, "agents.wakes.ack", {
+			agentId: agentState.id,
+			wakeIds,
+		});
+	};
+
+	/**
+	 * Build and emit a wake signal from either a live WS event or a pulled
+	 * durable outbox record. Returns true if it was newly delivered (or
+	 * already seen, in both cases safe to ack on server).
+	 */
+	const deliverWakePayload = (params: {
+		kind: "agent.mention" | "agent.thread_reply" | "agent.reaction" | "agent.prompt_resolved";
+		wakeId?: string | null;
+		channelId: string;
+		threadId: string;
+		messageId: string;
+		data: Record<string, any>;
+		caughtUp?: boolean;
+	}): boolean => {
+		if (!agentState) return false;
+		const { kind, wakeId, channelId, threadId, messageId, data, caughtUp } = params;
+		const myName = agentState.name;
+
+		// Primary dedupe key: durable wakeId if present, plus semantic event key so
+		// live WS push and outbox pull never double-deliver.
+		const semanticKey =
+			kind === "agent.mention" || kind === "agent.thread_reply"
+				? messageId
+					? `msg:${messageId}`
+					: ""
+				: kind === "agent.reaction"
+					? messageId
+						? `react:${messageId}:${String(data.emoji || "")}:${String(data.actorEmail || "")}`
+						: ""
+					: data.promptId
+						? `prompt:${String(data.promptId)}`
+						: "";
+
+		const alreadySeen =
+			(wakeId ? seenEventIds.has(`wake:${wakeId}`) : false) ||
+			(semanticKey ? seenEventIds.has(semanticKey) : false);
+
+		if (alreadySeen) {
+			if (wakeId) rememberEvent(`wake:${wakeId}`, true);
+			return true;
+		}
+
+		// Record seen BEFORE emitting & acking (DeliverBeforeAck invariant)
+		if (wakeId) rememberEvent(`wake:${wakeId}`, true);
+		if (semanticKey) rememberEvent(semanticKey, true);
+
+		const channelSlug = String(data.channelSlug || channelId || "channel");
+		const suffix = caughtUp ? " (caught up)" : "";
+
+		if (kind === "agent.mention") {
+			const attribution = String(data.attribution || data.authorEmail || "someone");
+			const body = String(data.body || data.preview || "");
+			emitBoardWake({
+				id: `board-mention:${wakeId || messageId || Date.now()}`,
+				source: "automation",
+				label: `Board ping in #${channelSlug}`,
+				prompt:
+					`[Board ping${suffix}] ${attribution} mentioned @${myName} in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
+					`${body}\n\n` +
+					`Reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
+				urgent: false,
+				meta: { kind: "board.agent.mention", wakeId, channelId, channelSlug, threadId, messageId },
+			});
+			return true;
+		}
+
+		if (kind === "agent.thread_reply") {
+			const attribution = String(data.attribution || data.authorEmail || "someone");
+			const body = String(data.body || data.preview || "");
+			emitBoardWake({
+				id: `board-reply:${wakeId || messageId || Date.now()}`,
+				source: "automation",
+				label: `Board thread reply in #${channelSlug}`,
+				prompt:
+					`[Board thread reply${suffix}] ${attribution} replied in a thread you participated in on #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
+					`${body}\n\n` +
+					`Check if a response is needed; reply via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
+				urgent: false,
+				meta: { kind: "board.agent.thread_reply", wakeId, channelId, channelSlug, threadId, messageId },
+			});
+			return true;
+		}
+
+		if (kind === "agent.reaction") {
+			const emoji = String(data.emoji || "");
+			const attribution = String(data.attribution || data.actorEmail || "someone");
+			const preview = String(data.preview || "");
+			emitBoardWake({
+				id: `board-reaction:${wakeId || messageId || Date.now()}:${emoji}`,
+				source: "automation",
+				label: `Board reaction ${emoji} in #${channelSlug}`,
+				prompt:
+					`[Board reaction${suffix}] ${attribution} reacted ${emoji} to your message in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${messageId}):\n\n` +
+					`> ${preview}\n\n` +
+					`No reply needed if it's just an acknowledgement (like 👍, ❤️, 👀); act only if the reaction signals an action.`,
+				urgent: false,
+				meta: { kind: "board.agent.reaction", wakeId, channelId, channelSlug, threadId, messageId, emoji },
+			});
+			return true;
+		}
+
+		if (kind === "agent.prompt_resolved") {
+			const promptId = String(data.promptId || "");
+			const title = String(data.title || "Interactive prompt");
+			const optionId = String(data.optionId || data.resolvedOptionId || "");
+			const optionLabel = String(data.optionLabel || data.resolvedOptionLabel || "");
+			const note = String(data.note || data.resolvedNote || "");
+			const resolvedBy = String(data.resolvedBy || data.resolvedByAttribution || data.resolvedByEmail || "someone");
+
+			emitBoardWake({
+				id: `board-prompt-resolved:${wakeId || promptId || Date.now()}`,
+				source: "automation",
+				label: `Board prompt resolved in #${channelSlug}`,
+				prompt:
+					`[Board prompt resolved${suffix}] ${resolvedBy} responded to "${title}" in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, promptId: ${promptId}).` +
+					(optionLabel ? `\nChoice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "") +
+					(note ? `\nNote: ${note}` : "") +
+					`\n\nContinue your work based on this response and report back in-thread via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
+				urgent: false,
+				meta: { kind: "board.agent.prompt_resolved", wakeId, promptId, channelId, channelSlug, threadId, optionId, optionLabel, note },
+			});
+			return true;
+		}
+
+		return false;
+	};
+
+	/**
+	 * Drain all pending (unacked) durable wakes from the server outbox for this
+	 * agent. Single-flight so connect + reconcile timer never overlap.
+	 */
+	const drainPendingWakes = async (caughtUp = true): Promise<void> => {
+		if (shuttingDown || authFailed || !listenEnabled || !config || !agentState) return;
+		if (wakeDrainInFlight) return wakeDrainInFlight;
+
+		wakeDrainInFlight = (async () => {
+			try {
+				if (!config || !agentState) return;
+				const currentAgentId = agentState.id;
+				const res = await boardActionRequest<{ agentId: string; items: DurableWakeRecord[] }>(
+					config,
+					"agents.wakes",
+					{ agentId: currentAgentId, limit: 50 },
+				);
+				lastWakeDrainAt = Date.now();
+				if (!res.ok) {
+					if (res.status === 401 || res.status === 403) {
+						authFailed = true;
+						lastError = `auth failed (${res.status}): ${res.error}`;
+						stopHeartbeat();
+						stopInboxListener();
+					}
+					return;
+				}
+				const items = res.data?.items ?? [];
+				if (items.length === 0) return;
+
+				const toAck: string[] = [];
+				for (const item of items) {
+					if (!agentState || agentState.id !== currentAgentId) break;
+					const handled = deliverWakePayload({
+						kind: item.kind,
+						wakeId: item.id,
+						channelId: item.channelId,
+						threadId: item.threadId || item.messageId || "",
+						messageId: item.messageId || String(item.payload?.messageId || ""),
+						data: item.payload ?? {},
+						caughtUp,
+					});
+					if (handled) toAck.push(item.id);
+				}
+
+				if (toAck.length > 0) {
+					await ackWakeIds(toAck);
+				}
+			} finally {
+				wakeDrainInFlight = null;
+			}
+		})();
+
+		return wakeDrainInFlight;
+	};
+
 	const handleInboxEvent = (raw: string) => {
 		if (!agentState) return;
 		let ev: { type?: string; channelId?: string; threadId?: string; timestamp?: number; data?: Record<string, any> };
@@ -315,7 +626,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		// Sync name if renamed from Board UI, or re-register if this agent was removed from UI
+		// Sync name if renamed from Board UI, or stop if removed from UI
 		if (ev.type === "agent.updated") {
 			const removedId = typeof ev.data?.removedAgentId === "string" ? ev.data.removedAgentId : null;
 			if (removedId && removedId === agentState.id) {
@@ -326,169 +637,57 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			}
 			const updated = ev.data?.agent as { id?: string; name?: string } | undefined;
 			if (updated?.id === agentState.id && typeof updated.name === "string" && updated.name.trim()) {
-				agentState = { ...agentState, name: updated.name.trim() };
+				const nextName = updated.name.trim();
+				if (nextName !== agentState.name) {
+					agentState = { ...agentState, name: nextName };
+					persistSessionIdentity();
+				}
 			}
 			return;
 		}
 
-		const myNameLower = agentState.name.toLowerCase();
+		if (
+			ev.type !== "agent.mention" &&
+			ev.type !== "agent.thread_reply" &&
+			ev.type !== "agent.reaction" &&
+			ev.type !== "agent.prompt_resolved"
+		) {
+			return;
+		}
+
+		const data = ev.data ?? {};
 		const myId = agentState.id;
+		const myNameLower = agentState.name.toLowerCase();
+		const targetAgents = Array.isArray(data.targetAgents)
+			? (data.targetAgents as Array<{ id?: string; name?: string; wakeId?: string }>)
+			: [];
+		const matchedTarget = targetAgents.find(
+			t => (t.id && t.id === myId) || (t.name && t.name.toLowerCase() === myNameLower),
+		);
+		if (!matchedTarget) return;
 
-		const matchesTargets = (targets: Array<{ id?: string; name?: string }> | undefined): boolean =>
-			Array.isArray(targets) &&
-			targets.some((t) => t?.id === myId || (typeof t?.name === "string" && t.name.toLowerCase() === myNameLower));
+		const wakeIdsMap =
+			data.wakeIds && typeof data.wakeIds === "object" ? (data.wakeIds as Record<string, string>) : null;
+		const wakeId =
+			(typeof matchedTarget.wakeId === "string" && matchedTarget.wakeId) ||
+			(wakeIdsMap && typeof wakeIdsMap[myId] === "string" ? wakeIdsMap[myId] : null);
 
-		if (ev.type === "agent.mention") {
-			const data = ev.data || {};
-			if (!matchesTargets(data.targetAgents)) return;
-			const msgId = String(data.messageId || "");
-			if (msgId && !rememberEvent(`msg:${msgId}`)) return;
+		const channelId = String(ev.channelId || data.channelId || "");
+		const messageId = String(data.messageId || "");
+		const threadId = String(ev.threadId || data.threadId || messageId || "");
 
-			const channelSlug = String(data.channelSlug || data.channelId || "channel");
-			const channelId = String(ev.channelId || data.channelId || "");
-			const threadId = String(ev.threadId || data.threadId || msgId);
-			const author = String(data.attribution || data.authorEmail || "someone");
-			const body = String(data.body || data.preview || "").trim();
+		const handled = deliverWakePayload({
+			kind: ev.type,
+			wakeId,
+			channelId,
+			threadId,
+			messageId,
+			data,
+			caughtUp: false,
+		});
 
-			emitBoardWake({
-				id: `board-mention:${msgId || Date.now()}`,
-				source: "automation",
-				label: `Board ping in #${channelSlug}`,
-				prompt:
-					`[Board ping] ${author} mentioned @${agentState.name} in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId}):\n\n` +
-					`${body}\n\n` +
-					`Reply in-thread using board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }) or react via messages.react.`,
-				urgent: false,
-				meta: { kind: "board.agent.mention", channelId, channelSlug, threadId, messageId: msgId },
-			});
-			return;
-		}
-
-		if (ev.type === "agent.thread_reply") {
-			const data = ev.data || {};
-			if (!matchesTargets(data.targetAgents)) return;
-			const msgId = String(data.messageId || "");
-			if (msgId && !rememberEvent(`msg:${msgId}`)) return;
-
-			const channelSlug = String(data.channelSlug || data.channelId || "channel");
-			const channelId = String(ev.channelId || data.channelId || "");
-			const threadId = String(ev.threadId || data.threadId || msgId);
-			const author = String(data.attribution || data.authorEmail || "someone");
-			const body = String(data.body || data.preview || "").trim();
-
-			emitBoardWake({
-				id: `board-reply:${msgId || Date.now()}`,
-				source: "automation",
-				label: `Board thread reply in #${channelSlug}`,
-				prompt:
-					`[Board thread reply] ${author} replied in a #${channelSlug} thread you're participating in (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId}):\n\n` +
-					`${body}\n\n` +
-					`Respond in-thread via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }) or react if no reply is needed.`,
-				urgent: false,
-				meta: { kind: "board.agent.thread_reply", channelId, channelSlug, threadId, messageId: msgId },
-			});
-			return;
-		}
-
-		if (ev.type === "agent.reaction") {
-			const data = ev.data || {};
-			if (!matchesTargets(data.targetAgents)) return;
-			const msgId = String(data.messageId || "");
-			const emoji = String(data.emoji || "");
-			const actor = String(data.attribution || data.actorEmail || "someone");
-			const dedupeKey = `react:${msgId}:${emoji}:${data.actorEmail || actor}`;
-			if (!rememberEvent(dedupeKey)) return;
-
-			const channelSlug = String(data.channelSlug || data.channelId || "channel");
-			const channelId = String(ev.channelId || data.channelId || "");
-			const threadId = String(ev.threadId || data.threadId || msgId);
-			const preview = String(data.preview || "").trim();
-
-			emitBoardWake({
-				id: `board-react:${msgId}:${emoji}:${Date.now()}`,
-				source: "automation",
-				label: `Board reaction ${emoji} in #${channelSlug}`,
-				prompt:
-					`[Board reaction] ${actor} reacted ${emoji} to your message in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, messageId: ${msgId})` +
-					(preview ? `:\n> ${preview}` : ".") +
-					`\n\nIf this is just an acknowledgment (👍/❤️/👀), no reply is required.`,
-				urgent: false,
-				meta: { kind: "board.agent.reaction", channelId, channelSlug, threadId, messageId: msgId, emoji },
-			});
-			return;
-		}
-
-		if (ev.type === "agent.prompt_resolved") {
-			const data = ev.data || {};
-			if (!matchesTargets(data.targetAgents)) return;
-			const promptId = String(data.promptId || "");
-			if (promptId && !rememberEvent(`prompt:${promptId}`)) return;
-
-			const channelSlug = String(data.channelSlug || data.channelId || "channel");
-			const channelId = String(ev.channelId || data.channelId || "");
-			const threadId = String(ev.threadId || data.threadId || "");
-			const title = String(data.title || "Interactive prompt");
-			const optionId = data.resolvedOptionId ? String(data.resolvedOptionId) : "";
-			const optionLabel = data.resolvedOptionLabel ? String(data.resolvedOptionLabel) : "";
-			const note = data.resolvedNote ? String(data.resolvedNote) : "";
-			const resolvedBy = String(data.resolvedByAttribution || data.resolvedByEmail || "someone");
-
-			emitBoardWake({
-				id: `board-prompt-resolved:${promptId || Date.now()}`,
-				source: "automation",
-				label: `Board prompt resolved in #${channelSlug}`,
-				prompt:
-					`[Board prompt resolved] ${resolvedBy} responded to "${title}" in #${channelSlug} (channelId: ${channelId}, threadId: ${threadId}, promptId: ${promptId}).` +
-					(optionLabel ? `\nChoice: ${optionLabel}${optionId ? ` (${optionId})` : ""}` : "") +
-					(note ? `\nNote: ${note}` : "") +
-					`\n\nContinue your work based on this response and report back in-thread via board_call("messages.post", { channel: "${channelId}", threadId: "${threadId}", body: "..." }).`,
-				urgent: false,
-				meta: { kind: "board.agent.prompt_resolved", promptId, channelId, channelSlug, threadId, optionId, optionLabel, note },
-			});
-		}
-	};
-
-	/**
-	 * Reconnect catch-up: if the WS was down for a window, fetch recent activity since
-	 * disconnect and wake on any missed @mentions targeting this agent (deduped via seenEventIds).
-	 */
-	const catchUpMissedMentions = async (sinceMs: number) => {
-		if (!config || !agentState || sinceMs <= 0) return;
-		const myName = agentState.name;
-		const mentionRe = new RegExp(`(^|[^a-zA-Z0-9._-])@${myName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-zA-Z0-9._-])`, "i");
-		const res = await boardActionRequest<{
-			items: Array<{
-				kind: string;
-				channelId: string;
-				channelSlug: string;
-				messageId: string;
-				threadId: string;
-				actorEmail: string;
-				actorName: string;
-				actorAgentName: string | null;
-				preview: string;
-				createdAt: number;
-			}>;
-		}>(config, "activity.list", { kind: "mention", limit: 15 });
-		if (!res.ok || !Array.isArray(res.data?.items)) return;
-
-		for (const item of res.data.items.reverse()) {
-			if (item.createdAt < sinceMs - 5_000) continue;
-			if (item.actorAgentName && item.actorAgentName.toLowerCase() === myName.toLowerCase()) continue;
-			if (!mentionRe.test(item.preview || "")) continue;
-			if (!rememberEvent(`msg:${item.messageId}`)) continue;
-
-			emitBoardWake({
-				id: `board-mention:${item.messageId}`,
-				source: "automation",
-				label: `Board ping in #${item.channelSlug}`,
-				prompt:
-					`[Board ping (caught up after reconnect)] ${item.actorName} mentioned @${myName} in #${item.channelSlug} (channelId: ${item.channelId}, threadId: ${item.threadId}, messageId: ${item.messageId}):\n\n` +
-					`${item.preview}\n\n` +
-					`Reply in-thread using board_call("messages.post", { channel: "${item.channelId}", threadId: "${item.threadId}", body: "..." }).`,
-				urgent: false,
-				meta: { kind: "board.agent.mention", channelId: item.channelId, channelSlug: item.channelSlug, threadId: item.threadId, messageId: item.messageId },
-			});
+		if (handled && wakeId) {
+			void ackWakeIds([wakeId]);
 		}
 	};
 
@@ -510,10 +709,8 @@ export default function boardExtension(pi: ExtensionAPI): void {
 
 			const scheduleReconnect = (closeCode?: number) => {
 				if (inboxWs !== ws) return;
-				const wasConnected = wsConnected;
 				wsConnected = false;
 				inboxWs = null;
-				if (wasConnected) lastDisconnectedAt = Date.now();
 				if (wsPingTimer) {
 					clearInterval(wsPingTimer);
 					wsPingTimer = null;
@@ -522,194 +719,178 @@ export default function boardExtension(pi: ExtensionAPI): void {
 					clearTimeout(wsPongTimer);
 					wsPongTimer = null;
 				}
-				// Circuit breaker: 4001 = Unauthorized from server DO
 				if (closeCode === 4001) {
 					authFailed = true;
-					lastError = "WebSocket unauthorized (token revoked or expired). Run /board auth <token>.";
+					lastError = "inbox auth failed (4001)";
+					stopHeartbeat();
 					return;
 				}
 				if (shuttingDown || authFailed || !listenEnabled || !config || !agentState) return;
+				if (wsReconnectTimer) return;
 				const delay = jitteredBackoff(wsReconnectAttempt, WS_RECONNECT_BASE_MS, WS_RECONNECT_MAX_MS);
 				wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 6);
 				wsReconnectTimer = setTimeout(() => {
 					wsReconnectTimer = null;
 					connectInboxListener();
 				}, delay);
-				wsReconnectTimer.unref?.();
 			};
 
 			ws.addEventListener("open", () => {
 				if (inboxWs !== ws) return;
-				const downSince = lastDisconnectedAt;
 				wsConnected = true;
 				wsReconnectAttempt = 0;
 				lastConnectedAt = Date.now();
 				lastPongAt = lastConnectedAt;
 				lastError = null;
 
-				if (downSince > 0) {
-					void catchUpMissedMentions(downSince);
-				}
+				// Always drain durable outbox on (re)connect — guarantees zero lost wakes
+				void drainPendingWakes(true);
 
 				if (wsPingTimer) clearInterval(wsPingTimer);
 				wsPingTimer = setInterval(() => {
 					if (inboxWs !== ws || ws.readyState !== WebSocket.OPEN) return;
 					try {
-						ws.send(JSON.stringify({ type: "ping" }));
+						ws.send(JSON.stringify({ type: "ping", timestamp: Date.now() }));
+						if (wsPongTimer) clearTimeout(wsPongTimer);
+						wsPongTimer = setTimeout(() => {
+							if (inboxWs !== ws) return;
+							lastError = "inbox pong timeout — reconnecting";
+							try {
+								ws.close();
+							} catch {
+								// ignore
+							}
+							scheduleReconnect();
+						}, WS_PONG_TIMEOUT_MS);
 					} catch {
 						scheduleReconnect();
-						return;
 					}
-					// Half-open watchdog: if no pong arrives within WS_PONG_TIMEOUT_MS, force close & reconnect
-					if (wsPongTimer) clearTimeout(wsPongTimer);
-					wsPongTimer = setTimeout(() => {
-						if (inboxWs !== ws) return;
-						wsPongTimer = null;
-						try {
-							ws.close();
-						} catch {
-							// ignore
-						}
-						scheduleReconnect();
-					}, WS_PONG_TIMEOUT_MS);
-					wsPongTimer.unref?.();
 				}, WS_PING_INTERVAL_MS);
-				wsPingTimer.unref?.();
 			});
 
-			ws.addEventListener("message", (event) => {
-				if (inboxWs !== ws) return;
-				const text = typeof event.data === "string" ? event.data : "";
-				if (text) handleInboxEvent(text);
+			ws.addEventListener("message", (event: MessageEvent) => {
+				const raw = typeof event.data === "string" ? event.data : String(event.data ?? "");
+				handleInboxEvent(raw);
 			});
 
-			ws.addEventListener("close", (ev: any) => {
-				scheduleReconnect(typeof ev?.code === "number" ? ev.code : undefined);
+			ws.addEventListener("close", (event: CloseEvent) => {
+				scheduleReconnect(event?.code);
 			});
+
 			ws.addEventListener("error", () => {
 				scheduleReconnect();
 			});
 		} catch (err) {
-			wsConnected = false;
 			lastError = err instanceof Error ? err.message : String(err);
 		}
 	};
 
 	/**
-	 * Coalesced desired-status heartbeat loop (BoardAgentConnection.tla: StatusConvergedWhenIdle).
-	 * Never drops a busy<->online transition that arrives while a previous heartbeat is in flight.
+	 * Coalesced status heartbeat loop (BoardAgentConnection.tla: StatusConvergedWhenIdle).
 	 */
-	const flushStatusHeartbeat = async (force = false, timeoutMs = REQUEST_TIMEOUT_MS) => {
-		if (!config || !agentState || authFailed) return;
-		if (hbInFlight && desiredStatus !== "offline") return;
-
+	const flushStatusHeartbeat = async (): Promise<void> => {
+		if (hbInFlight || !config || !agentState || authFailed) return;
 		hbInFlight = true;
 		try {
 			while (config && agentState && !authFailed) {
 				const target = desiredStatus;
-				const res = await boardActionRequest<{
-					id: string;
-					name?: string;
-					status: AgentStatus;
-					lastHeartbeatAt: number;
-				}>(config, "agents.heartbeat", { agentId: agentState.id, status: target }, timeoutMs);
-
-				if (res.ok) {
-					agentState = {
-						...agentState,
-						name: res.data.name || agentState.name,
-						status: res.data.status,
-						lastHeartbeatAt: res.data.lastHeartbeatAt,
-					};
-					lastError = null;
-					// If desiredStatus changed while this request was in flight, loop immediately to converge
-					if (desiredStatus !== target && !shuttingDown) {
-						continue;
+				const currentAgentId = agentState.id;
+				const res = await boardActionRequest<any>(config, "agents.heartbeat", {
+					agentId: currentAgentId,
+					status: target,
+				});
+				if (!res.ok) {
+					if (res.status === 401 || res.status === 403) {
+						authFailed = true;
+						lastError = `auth failed (${res.status}): ${res.error}`;
+						stopHeartbeat();
+						stopInboxListener();
+						return;
 					}
-					break;
+					if (res.status === 404) {
+						agentState = null;
+						if (lastCtx && !shuttingDown) {
+							void registerSession(lastCtx);
+						}
+						return;
+					}
+					lastError = res.error;
+					return;
 				}
-
-				if (res.status === 401 || res.status === 403) {
-					authFailed = true;
-					lastError = `Auth failed (${res.status}): ${res.error}`;
-					stopHeartbeat();
-					stopInboxListener();
-					break;
+				if (agentState && agentState.id === currentAgentId) {
+					agentState.status = target;
+					agentState.lastHeartbeatAt = Date.now();
+					lastError = null;
 				}
-				if (res.status === 404 && target !== "offline") {
-					agentState = null;
-					stopHeartbeat();
-					if (lastCtx) void registerSession(lastCtx);
-					break;
-				}
-
-				lastError = res.error;
-				if (!force) break;
-				break;
+				if (desiredStatus === target) break;
 			}
 		} finally {
 			hbInFlight = false;
 		}
 	};
 
-	const setDesiredStatus = (status: AgentStatus, timeoutMs = REQUEST_TIMEOUT_MS) => {
+	const setDesiredStatus = (status: "online" | "busy" | "offline") => {
+		const changed = desiredStatus !== status;
 		desiredStatus = status;
-		if (!agentState || !config || authFailed) return;
-		if (agentState.status === status && status !== "offline") return;
-		return flushStatusHeartbeat(false, timeoutMs);
+		if (!config || !agentState || authFailed) return;
+		if (!changed && status !== "offline") return;
+		void flushStatusHeartbeat();
 	};
 
 	const scheduleRegisterRetry = () => {
-		if (shuttingDown || authFailed || !lastCtx) return;
-		clearRegisterRetry();
+		if (shuttingDown || authFailed || !lastCtx || registerRetryTimer) return;
 		const delay = jitteredBackoff(registerRetryAttempt, REGISTER_RETRY_BASE_MS, REGISTER_RETRY_MAX_MS);
 		registerRetryAttempt = Math.min(registerRetryAttempt + 1, 6);
 		registerRetryTimer = setTimeout(() => {
 			registerRetryTimer = null;
-			if (lastCtx && !agentState && !shuttingDown && !authFailed) {
+			if (lastCtx && !shuttingDown && !authFailed) {
 				void registerSession(lastCtx);
 			}
 		}, delay);
-		registerRetryTimer.unref?.();
 	};
 
-	const registerSession = async (ctx: ExtensionContext): Promise<boolean> => {
+	const registerSession = async (ctx: ExtensionContext, explicitName?: string): Promise<boolean> => {
 		lastCtx = ctx;
 		if (registerInFlight) return registerInFlight;
 
-		const run = (async () => {
+		registerInFlight = (async () => {
 			config = loadBoardConfig();
 			if (!config) {
 				agentState = null;
 				lastError = null;
+				clearRegisterRetry();
 				stopHeartbeat();
 				stopInboxListener();
-				clearRegisterRetry();
 				return false;
 			}
 
-			const { name, machine } = deriveDefaultAgentName(ctx, config);
-			const res = await boardActionRequest<{
-				id: string;
-				ownerEmail?: string;
-				name: string;
-				status: AgentStatus;
-				lastHeartbeatAt: number;
-			}>(config, "agents.register", {
-				agentId: agentState?.id,
-				name,
+			// Restore per-session persisted identity + seenWakeIds on first boot / /reload
+			const persisted = loadPersistedSessionState(ctx);
+			if (persisted.seenWakeIds?.length) {
+				for (const key of persisted.seenWakeIds) {
+					seenEventIds.add(key);
+				}
+			}
+
+			const { name: derivedName, machine } = deriveDefaultAgentName(ctx, config, persisted);
+			const chosenName = explicitName ? sanitizeName(explicitName) || derivedName : derivedName;
+			const targetAgentId = agentState?.id ?? persisted.agentId;
+
+			const res = await boardActionRequest<any>(config, "agents.register", {
+				...(targetAgentId ? { agentId: targetAgentId } : {}),
+				name: chosenName,
 				harness: "pi",
 				machine,
-				subscribedChannels: config.defaultChannels,
+				subscribedChannels: config.defaultChannels ?? [],
 			});
 
 			if (!res.ok) {
 				lastError = res.error;
 				if (res.status === 401 || res.status === 403) {
 					authFailed = true;
+					clearRegisterRetry();
 					stopHeartbeat();
 					stopInboxListener();
-					clearRegisterRetry();
 				} else {
 					scheduleRegisterRetry();
 				}
@@ -719,127 +900,121 @@ export default function boardExtension(pi: ExtensionAPI): void {
 			authFailed = false;
 			registerRetryAttempt = 0;
 			clearRegisterRetry();
+
 			agentState = {
 				id: res.data.id,
 				name: res.data.name,
 				machine,
-				status: res.data.status,
-				lastHeartbeatAt: res.data.lastHeartbeatAt,
+				status: res.data.status ?? "online",
+				lastHeartbeatAt: Date.now(),
 			};
-			if (res.data.ownerEmail) ownerEmail = res.data.ownerEmail;
+			ownerEmail = typeof res.data.ownerEmail === "string" ? res.data.ownerEmail : ownerEmail;
 			lastError = null;
 
-			// If desiredStatus became busy while registering, immediately converge
-			if (desiredStatus !== agentState.status) {
-				void flushStatusHeartbeat(false);
+			// Persist agentId + agentName to this Pi session log so /reload never forks or resets
+			if (persisted.agentId !== agentState.id || persisted.agentName !== agentState.name) {
+				persistSessionIdentity();
+			}
+
+			if (desiredStatus !== "online") {
+				void flushStatusHeartbeat();
 			}
 
 			stopHeartbeat();
 			heartbeatTimer = setInterval(() => {
-				if (!agentState || shuttingDown || authFailed) return;
-				void flushStatusHeartbeat(true);
+				if (shuttingDown || authFailed) return;
+				void flushStatusHeartbeat();
 			}, HEARTBEAT_INTERVAL_MS);
-			heartbeatTimer.unref?.();
 
+			// Periodic outbox reconciliation belt-and-suspenders (handles silent network drops / WS unavailable)
+			wakeReconcileTimer = setInterval(() => {
+				if (shuttingDown || authFailed || !listenEnabled) return;
+				void drainPendingWakes(true);
+			}, WAKE_RECONCILE_INTERVAL_MS);
+
+			// Drain immediately on register even before WS finishes handshake
+			void drainPendingWakes(true);
 			connectInboxListener();
 			return true;
-		})();
+		})().finally(() => {
+			registerInFlight = null;
+		});
 
-		registerInFlight = run;
-		try {
-			return await run;
-		} finally {
-			if (registerInFlight === run) registerInFlight = null;
-		}
+		return registerInFlight;
 	};
 
-	const renameAgent = async (newName: string, persist = true): Promise<{ ok: true; name: string } | { ok: false; error: string }> => {
-		const cleaned = sanitizeName(newName);
+	const renameAgent = async (newNameRaw: string): Promise<{ ok: true; name: string } | { ok: false; error: string }> => {
+		const cleaned = sanitizeName(newNameRaw);
 		if (!cleaned) return { ok: false, error: "Name must contain letters or numbers." };
-		if (!config) config = loadBoardConfig();
-		if (!config) return { ok: false, error: "Board not configured." };
-		if (!agentState && lastCtx) await registerSession(lastCtx);
-		if (!agentState) return { ok: false, error: lastError || "Agent not registered." };
+		if (!config) return { ok: false, error: "Board is not configured." };
+		if (!agentState) return { ok: false, error: "Agent is not registered yet." };
 
-		const res = await boardActionRequest<{ id: string; name: string; status: AgentStatus; lastHeartbeatAt: number }>(
-			config,
-			"agents.update",
-			{ agentId: agentState.id, name: cleaned },
-		);
+		const res = await boardActionRequest<any>(config, "agents.update", {
+			agentId: agentState.id,
+			name: cleaned,
+		});
 		if (!res.ok) return { ok: false, error: res.error };
 
-		agentState = {
-			...agentState,
-			name: res.data.name,
-			lastHeartbeatAt: res.data.lastHeartbeatAt,
-		};
-		if (persist && config.source === "board.json") {
-			saveBoardConfigPatch({ agentName: res.data.name });
-			config = { ...config, agentName: res.data.name };
-		}
-		return { ok: true, name: res.data.name };
+		agentState = { ...agentState, name: res.data.name ?? cleaned };
+		persistSessionIdentity();
+		return { ok: true, name: agentState.name };
 	};
 
 	pi.events.on(AUTONOMY_EVENTS.QUERY_ACTIVE, (raw: unknown) => {
-		const payload = raw as QueryActivePayload | undefined;
-		if (!payload || !Array.isArray(payload.items)) return;
-		if (listenEnabled && wsConnected && agentState) {
-			payload.items.push({
-				id: `board:${agentState.id.slice(0, 8)}`,
-				source: "automation",
-				label: `Board (${agentState.name})`,
-				status: "listening",
-			});
-		}
+		const reply = raw as { items?: Array<{ kind: string; label: string; detail?: string }> };
+		if (!reply?.items || !agentState || !wsConnected || !listenEnabled) return;
+		reply.items.push({
+			kind: "automation",
+			label: `Board (${agentState.name})`,
+			detail: "listening",
+		});
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		shuttingDown = false;
 		authFailed = false;
-		desiredStatus = "online";
-		lastCtx = ctx;
-		if (ctx.hasUI) ctx.ui.setStatus("board", undefined);
 		void registerSession(ctx);
 	});
 
-	pi.on("agent_start", async (_event, ctx) => {
-		lastCtx = ctx;
-		void setDesiredStatus("busy");
+	pi.on("agent_start", async () => {
+		setDesiredStatus("busy");
 	});
 
-	pi.on("agent_end", async (_event, ctx) => {
-		lastCtx = ctx;
-		void setDesiredStatus("online");
+	pi.on("agent_end", async () => {
+		setDesiredStatus("online");
 	});
 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		flushPersistedSeen();
 		clearRegisterRetry();
 		stopHeartbeat();
 		stopInboxListener();
 		if (config && agentState && !authFailed) {
 			desiredStatus = "offline";
-			await flushStatusHeartbeat(true, 2000);
+			await flushStatusHeartbeat();
 		}
 	});
+
+	// --- Tools ---
 
 	pi.registerTool({
 		name: "board_status",
 		label: "Board Status",
-		description: "Check this Pi session's Board agent identity and listener state.",
+		description: "Check this Pi session's Board agent identity, durable wake status, and listener state.",
 		parameters: Type.Object({}),
 		async execute() {
-			if (!config) config = loadBoardConfig();
+			const cfg = config ?? loadBoardConfig();
 			return {
 				content: [
 					{
 						type: "text",
 						text: JSON.stringify(
 							{
-								configured: Boolean(config),
-								url: config?.url ?? DEFAULT_BOARD_URL,
+								configured: Boolean(cfg),
+								url: cfg?.url ?? null,
 								registered: Boolean(agentState),
-								listening: listenEnabled && wsConnected,
+								listening: wsConnected && listenEnabled,
 								authFailed,
 								agent: agentState
 									? {
@@ -852,6 +1027,8 @@ export default function boardExtension(pi: ExtensionAPI): void {
 									: null,
 								lastConnectedAt: lastConnectedAt || null,
 								lastPongAt: lastPongAt || null,
+								lastWakeDrainAt: lastWakeDrainAt || null,
+								seenCount: seenEventIds.size,
 								lastError,
 							},
 							null,
@@ -868,31 +1045,23 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		name: "board_call",
 		label: "Board API",
 		description:
-			"Call any Board action (POST /api/actions/:action) using this Pi session's Board agent identity. Auto-injects senderAgent on messages.post, messages.react, messages.forward, prompts.create, and agents.typing, and syncs local state on agents.update.",
+			"Call any Board action (POST /api/actions/:action) using this Pi session's Board agent identity. Auto-injects senderAgent on messages.post, messages.react, messages.forward, prompts.create, and agents.typing, and persists local session state on agents.update.",
 		parameters: Type.Object({
 			action: Type.String({
 				description:
-					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, prompts.create, prompts.list, prompts.resolve, prompts.cancel, activity.list, schedules.list, schedules.create, search.query, agents.list, agents.update, agents.typing, emojis.list, artifacts.mine.",
+					"Board action name, e.g. whoami, channels.list, messages.list, messages.post, messages.react, messages.forward, threads.get, prompts.create, prompts.list, prompts.resolve, prompts.cancel, activity.list, schedules.list, schedules.create, search.query, agents.list, agents.update, agents.wakes, agents.wakes.ack, agents.typing, emojis.list, artifacts.mine.",
 			}),
-			input: Type.Optional(
-				Type.Record(Type.String(), Type.Any(), {
-					description: "JSON input object for the action.",
-				}),
-			),
+			input: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "JSON input object for the action." })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (!config) config = loadBoardConfig();
-			if (!config) {
+			const cfg = config ?? loadBoardConfig();
+			if (!cfg) {
 				return {
-					content: [{ type: "text", text: JSON.stringify({ error: "not_configured" }) }],
-					isError: true,
+					content: [{ type: "text", text: JSON.stringify({ error: "not_configured", hint: "Run /board auth <brd_token>" }) }],
 					details: {},
 				};
 			}
-
-			if (!agentState && !authFailed) {
-				await registerSession(ctx);
-			}
+			if (!agentState) await registerSession(ctx);
 
 			const payload: Record<string, unknown> = { ...(params.input ?? {}) };
 			if (
@@ -901,7 +1070,7 @@ export default function boardExtension(pi: ExtensionAPI): void {
 					params.action === "messages.react" ||
 					params.action === "messages.forward" ||
 					params.action === "prompts.create") &&
-				payload.senderAgent === undefined
+				!payload.senderAgent
 			) {
 				payload.senderAgent = {
 					name: agentState.name,
@@ -909,28 +1078,26 @@ export default function boardExtension(pi: ExtensionAPI): void {
 					machine: agentState.machine,
 				};
 			}
-
 			if (agentState && params.action === "agents.typing") {
-				if (payload.agentName === undefined) payload.agentName = agentState.name;
-				if (payload.agentId === undefined) payload.agentId = agentState.id;
-				if (payload.harness === undefined) payload.harness = "pi";
+				if (!payload.agentName) payload.agentName = agentState.name;
+				if (!payload.agentId) payload.agentId = agentState.id;
+				if (!payload.harness) payload.harness = "pi";
 			}
-
-			if (agentState && params.action === "agents.update" && payload.agentId === undefined) {
+			if (agentState && (params.action === "agents.update" || params.action === "agents.wakes" || params.action === "agents.wakes.ack") && !payload.agentId) {
 				payload.agentId = agentState.id;
 			}
 
-			const res = await boardActionRequest<any>(config, params.action, payload);
+			const res = await boardActionRequest(cfg, params.action, payload);
 			if (!res.ok) {
 				return {
 					content: [{ type: "text", text: JSON.stringify({ error: res.code, message: res.error, status: res.status }) }],
-					isError: true,
 					details: {},
 				};
 			}
 
-			if (params.action === "agents.update" && agentState && res.data?.id === agentState.id && typeof res.data?.name === "string") {
-				agentState = { ...agentState, name: res.data.name };
+			if (params.action === "agents.update" && agentState && typeof (res.data as any)?.name === "string") {
+				agentState = { ...agentState, name: (res.data as any).name };
+				persistSessionIdentity();
 			}
 
 			return {
@@ -940,68 +1107,86 @@ export default function boardExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerCommand("board", {
-		description: "Board agent (status | name <new> | listen on|off | reconnect | auth <token>)",
-		handler: async (args, ctx) => {
-			lastCtx = ctx;
-			const parts = args.trim().split(/\s+/).filter(Boolean);
-			const sub = (parts[0] || "status").toLowerCase();
+	// --- Minimal /board command ---
 
-			if (sub === "auth") {
-				const token = parts[1];
-				const url = parts[2] || DEFAULT_BOARD_URL;
-				if (!token || !token.startsWith("brd_")) {
+	pi.registerCommand("board", {
+		description: "Board agent: /board [status | name <new-name> | listen on|off | reconnect | auth <brd_token> [url]]",
+		handler: async (args, ctx) => {
+			const trimmed = (args ?? "").trim();
+			const [sub, ...rest] = trimmed.split(/\s+/);
+			const cmd = (sub || "status").toLowerCase();
+
+			if (cmd === "auth") {
+				const token = rest[0]?.trim();
+				const url = rest[1]?.trim();
+				if (!token) {
 					ctx.ui.notify("Usage: /board auth <brd_token> [url]", "warning");
 					return;
 				}
+				saveBoardConfigPatch({ token, ...(url ? { url: trimTrailingSlash(url) } : {}), disabled: false });
 				authFailed = false;
-				saveBoardConfigPatch({ url: trimTrailingSlash(url), token });
 				const ok = await registerSession(ctx);
-				ctx.ui.notify(ok ? `Board connected as ${agentState?.name}` : `Failed: ${lastError}`, ok ? "info" : "error");
+				ctx.ui.notify(
+					ok && agentState ? `Board connected as ${agentState.name}` : `Board auth failed: ${lastError ?? "unknown"}`,
+					ok ? "info" : "error",
+				);
 				return;
 			}
 
-			if (sub === "reconnect") {
+			if (cmd === "reconnect") {
 				authFailed = false;
 				wsReconnectAttempt = 0;
-				registerRetryAttempt = 0;
 				stopInboxListener();
 				const ok = await registerSession(ctx);
-				ctx.ui.notify(ok ? `Reconnected as ${agentState?.name}` : `Reconnect failed: ${lastError}`, ok ? "info" : "error");
+				ctx.ui.notify(
+					ok && agentState ? `Board reconnected as ${agentState.name}` : `Board reconnect failed: ${lastError ?? "unknown"}`,
+					ok ? "info" : "error",
+				);
 				return;
 			}
 
-			if (sub === "name" || sub === "rename") {
-				const next = parts.slice(1).join("-");
+			if (cmd === "name" || cmd === "rename") {
+				const next = rest.join(" ").trim();
 				if (!next) {
-					ctx.ui.notify(agentState ? `Current name: ${agentState.name} — use /board name <new-name>` : "Not registered yet.", "info");
+					ctx.ui.notify("Usage: /board name <new-name>", "warning");
 					return;
 				}
-				const res = await renameAgent(next, true);
-				ctx.ui.notify(res.ok ? `Renamed agent to ${res.name}` : `Rename failed: ${res.error}`, res.ok ? "info" : "error");
+				const result = await renameAgent(next);
+				ctx.ui.notify(
+					result.ok ? `Renamed Board agent to ${result.name}` : `Rename failed: ${result.error}`,
+					result.ok ? "info" : "error",
+				);
 				return;
 			}
 
-			if (sub === "listen") {
-				const mode = (parts[1] || "toggle").toLowerCase();
-				listenEnabled = mode === "on" || mode === "start" ? true : mode === "off" || mode === "stop" ? false : !listenEnabled;
-				if (listenEnabled) connectInboxListener();
-				else stopInboxListener();
+			if (cmd === "listen") {
+				const mode = (rest[0] || "toggle").toLowerCase();
+				listenEnabled = mode === "on" ? true : mode === "off" ? false : !listenEnabled;
+				if (listenEnabled) {
+					void drainPendingWakes(true);
+					connectInboxListener();
+				} else {
+					stopInboxListener();
+				}
 				ctx.ui.notify(`Board listener ${listenEnabled ? "on" : "off"}`, "info");
 				return;
 			}
 
-			if (!config) config = loadBoardConfig();
 			if (!config) {
-				ctx.ui.notify("Board not configured. Run /board auth <brd_token>", "warning");
+				ctx.ui.notify("Board not configured. Run /board auth <brd_token>", "info");
 				return;
 			}
-			const line = authFailed
-				? `Auth failed: ${lastError ?? "run /board auth <token>"}`
-				: agentState
-					? `${agentState.name} (${agentState.status}${listenEnabled ? (wsConnected ? ", listening" : ", reconnecting") : ", muted"})`
-					: `Not registered${lastError ? ` (${lastError})` : ""}`;
-			ctx.ui.notify(line, "info");
+			const stateLabel = authFailed
+				? "auth failed"
+				: !agentState
+					? "connecting"
+					: wsConnected
+						? "connected"
+						: "reconnecting";
+			ctx.ui.notify(
+				`Board: ${agentState?.name ?? "unregistered"} (${stateLabel})${lastError ? ` · ${lastError}` : ""}`,
+				authFailed ? "error" : "info",
+			);
 		},
 	});
 }
