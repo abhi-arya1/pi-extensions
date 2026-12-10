@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "executor": {
-      "url": "https://executor.cloud.abhia.dev/mcp"
+      "url": "https://your-executor-host.example.com/mcp"
     }
   }
 }

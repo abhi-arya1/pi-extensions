@@ -569,15 +569,30 @@ export default function promptStashExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function bindCtrlC(ctx: ExtensionContext) {
+	function bindStashKeys(ctx: ExtensionContext) {
 		unsubInput?.();
 		unsubInput = undefined;
 		if (!ctx.hasUI) return;
 		unsubInput = ctx.ui.onTerminalInput((data) => {
-			if (data === "\x03" || matchesKey(data, "ctrl+c")) {
+			if (pickerOpen) return undefined;
+			const isCtrlC = data === "\x03" || matchesKey(data, "ctrl+c");
+			const isCtrlU = data === "\x15" || matchesKey(data, "ctrl+u");
+			const isCtrlDelete =
+				matchesKey(data, "ctrl+delete") ||
+				matchesKey(data, "ctrl+backspace") ||
+				data === "\x1b[3;5~" ||
+				data === "\x1b[3^" ||
+				data === "\x1b[127;5u" ||
+				data === "\x1b[8;5u";
+
+			if (isCtrlC || isCtrlU || isCtrlDelete) {
 				const text = ctx.ui.getEditorText();
 				if (text && text.trim().length > 0) {
 					pushStash(text);
+					if (isCtrlDelete) {
+						ctx.ui.setEditorText("");
+						return { consume: true };
+					}
 				}
 			}
 			return undefined;
@@ -588,7 +603,7 @@ export default function promptStashExtension(pi: ExtensionAPI) {
 		currentSessionId = ctx.sessionManager.getSessionId();
 		stack = loadSessionStash(currentSessionId);
 		if (ctx.hasUI) ctx.ui.setWidget("prompt-stash", undefined);
-		bindCtrlC(ctx);
+		bindStashKeys(ctx);
 		mountEditor(ctx);
 		triggerRender();
 	});

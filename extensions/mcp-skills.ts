@@ -27,7 +27,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
  *
  * Naming:
  *   - For Executor's `skills` app (`skill://skills/<name>/SKILL.md`), uses `<name>`
- *     (e.g. `notify-abhi`, `homelab-maintenance`, `write-like-abhi`).
+ *     (e.g. `formal-verification`, `code-audit`, `doc-figures`).
  *   - For other apps (`skill://<app>/<name>/SKILL.md`):
  *       - if `<name>` === `<app>` (e.g. `chatgpt/chatgpt`, `bucket/bucket`), uses `<app>`.
  *       - otherwise uses `<app>-<name>` (e.g. `executor-app-authoring`, `github-tools`).
