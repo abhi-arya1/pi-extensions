@@ -690,16 +690,40 @@ function patchContainer(): void {
 				else if (event.y >= end) low = mid + 1;
 				else {
 					const child = layout.children[mid]!;
-					const res = child.handleMouse?.({
+					const childEvent: TuiMouseEvent = {
 						...event,
 						y: event.y - start,
 						height: end - start,
-					});
-					if (!res) return undefined;
-					if ((res as any).focus && (this as Component).handleInput) {
-						return { ...res, focusTarget: this } as any;
+					};
+					const rawRes = child.handleMouse?.(childEvent);
+					if (!rawRes) return undefined;
+					let dispatched: any;
+					if ("target" in rawRes) {
+						dispatched =
+							(rawRes as any).focus && (child as Component).handleInput
+								? { ...rawRes, focusTarget: child }
+								: rawRes;
+					} else {
+						if (!(rawRes as any).handled && !(rawRes as any).capture && !(rawRes as any).focus) {
+							return undefined;
+						}
+						dispatched = {
+							...rawRes,
+							handled: true,
+							...((rawRes as any).focus ? { focusTarget: child } : {}),
+							target: {
+								component: child,
+								originX: childEvent.screenX - childEvent.x,
+								originY: childEvent.screenY - childEvent.y,
+								width: childEvent.width,
+								height: childEvent.height,
+							},
+						};
 					}
-					return res;
+					if (dispatched.focus && (this as Component).handleInput) {
+						return { ...dispatched, focusTarget: this } as any;
+					}
+					return dispatched;
 				}
 			}
 			return undefined;
