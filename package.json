@@ -24,7 +24,10 @@
       "./extensions/inline-slash.ts",
       "./extensions/mcp-skills.ts",
       "./extensions/secrets.ts",
-      "./extensions/tui-turbo.ts"
+      "./extensions/tui-turbo.ts",
+      "./extensions/meter.ts",
+      "./extensions/tool-mount.ts",
+      "./extensions/probe.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
