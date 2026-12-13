@@ -576,240 +576,231 @@ export default function secretsExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// ── secret_list tool ───────────────────────────────────────────────────────
+	// ── Unified `secret` tool (replaces secret_list / secret_fetch / secret_exec) ──
 	pi.registerTool({
-		name: "secret_list",
-		label: "secret_list",
+		name: "secret",
+		label: "secret",
 		description:
-			"List the names and metadata (TTL, host restrictions, usage count) of one-off secrets currently loaded in RAM via `/secret`. Never returns secret values. Call this before asking the user to run `/secret <NAME>`.",
-		parameters: Type.Object({}),
-		async execute() {
-			const items = store.list();
-			if (items.length === 0) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "No secrets are currently loaded in RAM. Ask the user to run `/secret add` or `/secret <NAME>`.",
-						},
-					],
-					details: { secrets: [] },
-				};
-			}
-			const lines = items.map((s) => {
-				const hosts = s.allowedHosts?.length ? `, hosts=[${s.allowedHosts.join(", ")}]` : "";
-				return `- ${s.name} (remaining=${formatRemaining(s.expiresAt)}, uses=${s.uses}${hosts})`;
-			});
-			return {
-				content: [{ type: "text", text: `Loaded secrets (values hidden):\n${lines.join("\n")}` }],
-				details: { secrets: items },
-			};
-		},
-	});
-
-	// ── secret_fetch tool ──────────────────────────────────────────────────────
-	pi.registerTool({
-		name: "secret_fetch",
-		label: "secret_fetch",
-		description:
-			"Perform an HTTP request substituting `{{SECRET_NAME}}` placeholders in the URL, headers, or body from secrets loaded via `/secret`. Enforces each secret's optional host allowlist, refuses automatic redirects (so credentials are never forwarded cross-origin), and redacts any reflected secret values from response headers and body.",
+			"Use one-off RAM secrets loaded via `/secret` without exposing values to the model: action='list' lists loaded secret names/TTLs/hosts; action='fetch' performs an HTTP request substituting `{{SECRET_NAME}}` placeholders (enforces host allowlist, manual redirects, redacts responses); action='exec' runs a shell command with named secrets injected as env vars after explicit user confirmation.",
 		parameters: Type.Object({
-			url: Type.String({
-				description: "Target https:// or http:// URL (may contain `{{SECRET_NAME}}` placeholders).",
-			}),
+			action: Type.Union(
+				[
+					Type.Literal("list"),
+					Type.Literal("fetch"),
+					Type.Literal("exec"),
+				],
+				{
+					description: "Action: 'list', 'fetch', or 'exec'.",
+				},
+			),
+			url: Type.Optional(
+				Type.String({
+					description: "[fetch] Target https:// or http:// URL (may contain `{{SECRET_NAME}}` placeholders).",
+				}),
+			),
 			method: Type.Optional(
 				Type.String({
-					description: "HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD). Default: GET.",
+					description: "[fetch] HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD). Default: GET.",
 				}),
 			),
 			headers: Type.Optional(
 				Type.Record(Type.String(), Type.String(), {
 					description:
-						"Request headers map. Use `{{SECRET_NAME}}` in values, e.g. `{\"Authorization\": \"Bearer {{STRIPE_KEY}}\"}`.",
+						"[fetch] Request headers map. Use `{{SECRET_NAME}}` in values, e.g. `{\"Authorization\": \"Bearer {{STRIPE_KEY}}\"}`.",
 				}),
 			),
 			body: Type.Optional(
 				Type.String({
-					description: "Optional request body string (may contain `{{SECRET_NAME}}` placeholders).",
+					description: "[fetch] Optional request body string (may contain `{{SECRET_NAME}}` placeholders).",
 				}),
 			),
-			timeoutMs: Type.Optional(
-				Type.Number({
-					description: `Request timeout in milliseconds (default ${DEFAULT_FETCH_TIMEOUT_MS}, max 120000).`,
-					minimum: 1000,
-					maximum: 120000,
+			command: Type.Optional(
+				Type.String({
+					description:
+						"[exec] Shell command to execute. Reference injected secrets via `$SECRET_NAME` environment variables.",
 				}),
 			),
-		}),
-		async execute(_toolCallId, params, signal) {
-			const allSecretValues = store.allValues();
-			const safeError = (msg: string) => ({
-				content: [{ type: "text" as const, text: redactText(msg, allSecretValues) }],
-				isError: true,
-				details: {},
-			});
-
-			// 1. Validate URL syntax (with placeholders temporarily replaced by dummy token so URL parses cleanly)
-			let parsedUrl: URL;
-			try {
-				const dummyUrl = params.url.replace(/\{\{[A-Z][A-Z0-9_]{0,63}\}\}/g, "placeholder");
-				parsedUrl = new URL(dummyUrl);
-			} catch {
-				return safeError(`Invalid URL: ${params.url}`);
-			}
-			if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-				return safeError(`Unsupported protocol "${parsedUrl.protocol}". Only http: and https: are allowed.`);
-			}
-
-			// 2. Discover all referenced placeholders and verify host allowlists before resolving
-			const headerValues = params.headers ? Object.values(params.headers) : [];
-			const referencedNames = extractPlaceholderNames([params.url, params.body, ...headerValues]);
-
-			for (const name of referencedNames) {
-				const entry = store.get(name);
-				if (!entry) {
-					return safeError(
-						`Secret "${name}" is not loaded (or expired). Ask the user to run \`/secret ${name}\`.`,
-					);
-				}
-				if (!isHostAllowed(parsedUrl.hostname, entry.allowedHosts)) {
-					return safeError(
-						`Secret "${name}" is restricted to host(s) [${entry.allowedHosts?.join(", ")}] and cannot be sent to "${parsedUrl.hostname}".`,
-					);
-				}
-			}
-
-			// 3. Resolve placeholders
-			const resolver = (name: string) => store.get(name)?.value ?? null;
-			let resolvedUrl: string;
-			const resolvedHeaders: Record<string, string> = {};
-			let resolvedBody: string | undefined;
-			const usedSecrets = new Set<string>();
-
-			try {
-				const u = resolvePlaceholders(params.url, resolver);
-				resolvedUrl = u.resolved;
-				u.used.forEach((n) => usedSecrets.add(n));
-
-				const finalUrl = new URL(resolvedUrl);
-				if (finalUrl.hostname !== parsedUrl.hostname) {
-					return safeError("Placeholders may not change the target hostname.");
-				}
-
-				if (params.headers) {
-					for (const [k, v] of Object.entries(params.headers)) {
-						const r = resolvePlaceholders(v, resolver);
-						resolvedHeaders[k] = r.resolved;
-						r.used.forEach((n) => usedSecrets.add(n));
-					}
-				}
-				if (params.body !== undefined) {
-					const b = resolvePlaceholders(params.body, resolver);
-					resolvedBody = b.resolved;
-					b.used.forEach((n) => usedSecrets.add(n));
-				}
-			} catch (err) {
-				return safeError(err instanceof Error ? err.message : String(err));
-			}
-
-			for (const name of usedSecrets) {
-				store.recordUse(name);
-			}
-
-			// 4. Execute fetch with redirect: "manual" so secrets never follow redirects to another origin
-			const timeoutMs = Math.min(params.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS, 120_000);
-			const controller = new AbortController();
-			const onAbort = () => controller.abort();
-			signal?.addEventListener("abort", onAbort, { once: true });
-			const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-			try {
-				const method = (params.method ?? "GET").toUpperCase();
-				const res = await fetch(resolvedUrl, {
-					method,
-					headers: resolvedHeaders,
-					body: method === "GET" || method === "HEAD" ? undefined : resolvedBody,
-					redirect: "manual",
-					signal: controller.signal,
-				});
-
-				const rawBody = await res.text();
-				const valuesToRedact = store.allValues();
-				const safeBody = truncateBytes(redactText(rawBody, valuesToRedact));
-
-				const respHeaders: string[] = [];
-				res.headers.forEach((v, k) => {
-					respHeaders.push(`${k}: ${redactText(v, valuesToRedact)}`);
-				});
-
-				const summary = [
-					`HTTP ${res.status} ${res.statusText} (${method} ${parsedUrl.origin}${parsedUrl.pathname})`,
-					usedSecrets.size > 0 ? `Secrets used: ${Array.from(usedSecrets).sort().join(", ")}` : undefined,
-					"",
-					respHeaders.join("\n"),
-					"",
-					safeBody,
-				]
-					.filter((line) => line !== undefined)
-					.join("\n");
-
-				return {
-					content: [{ type: "text", text: summary }],
-					details: {
-						status: res.status,
-						usedSecrets: Array.from(usedSecrets).sort(),
-					},
-				};
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				return safeError(`secret_fetch failed: ${msg}`);
-			} finally {
-				clearTimeout(timer);
-				signal?.removeEventListener("abort", onAbort);
-			}
-		},
-	});
-
-	// ── secret_exec tool ───────────────────────────────────────────────────────
-	pi.registerTool({
-		name: "secret_exec",
-		label: "secret_exec",
-		description:
-			"Run a shell command with named `/secret` values injected as environment variables (never printed in the command string). Always asks the user to confirm the exact command and secret names before running, and redacts raw/encoded secret values from stdout and stderr. Prefer `secret_fetch` for HTTP APIs.",
-		parameters: Type.Object({
-			command: Type.String({
-				description:
-					"Shell command to execute. Reference injected secrets via `$SECRET_NAME` environment variables.",
-			}),
-			secrets: Type.Array(Type.String(), {
-				description: "Names of `/secret` entries to inject into the child process environment.",
-				minItems: 1,
-			}),
-			reason: Type.String({
-				description: "Short human-readable explanation shown to the user in the confirmation prompt.",
-			}),
+			secrets: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "[exec] Names of `/secret` entries to inject into the child process environment.",
+					minItems: 1,
+				}),
+			),
+			reason: Type.Optional(
+				Type.String({
+					description: "[exec] Short human-readable explanation shown to the user in the confirmation prompt.",
+				}),
+			),
 			cwd: Type.Optional(
 				Type.String({
-					description: "Working directory (defaults to current session cwd).",
+					description: "[exec] Working directory (defaults to current session cwd).",
 				}),
 			),
 			timeoutMs: Type.Optional(
 				Type.Number({
-					description: `Command timeout in milliseconds (default ${DEFAULT_EXEC_TIMEOUT_MS}, max 300000).`,
+					description: `[fetch|exec] Timeout in ms (fetch default ${DEFAULT_FETCH_TIMEOUT_MS}, max 120000; exec default ${DEFAULT_EXEC_TIMEOUT_MS}, max 300000).`,
 					minimum: 1000,
 					maximum: 300000,
 				}),
 			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (params.action === "list") {
+				const items = store.list();
+				if (items.length === 0) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "No secrets are currently loaded in RAM. Ask the user to run `/secret add` or `/secret <NAME>`.",
+							},
+						],
+						details: { action: "list", secrets: [] },
+					};
+				}
+				const lines = items.map((s) => {
+					const hosts = s.allowedHosts?.length ? `, hosts=[${s.allowedHosts.join(", ")}]` : "";
+					return `- ${s.name} (remaining=${formatRemaining(s.expiresAt)}, uses=${s.uses}${hosts})`;
+				});
+				return {
+					content: [{ type: "text", text: `Loaded secrets (values hidden):\n${lines.join("\n")}` }],
+					details: { action: "list", secrets: items },
+				};
+			}
+
 			const allSecretValues = store.allValues();
 			const safeError = (msg: string) => ({
 				content: [{ type: "text" as const, text: redactText(msg, allSecretValues) }],
 				isError: true,
-				details: {},
+				details: { action: params.action },
 			});
 
-			// 1. Validate requested secret names exist
+			if (params.action === "fetch") {
+				if (!params.url) {
+					return safeError("action='fetch' requires `url`.");
+				}
+				let parsedUrl: URL;
+				try {
+					const dummyUrl = params.url.replace(/\{\{[A-Z][A-Z0-9_]{0,63}\}\}/g, "placeholder");
+					parsedUrl = new URL(dummyUrl);
+				} catch {
+					return safeError(`Invalid URL: ${params.url}`);
+				}
+				if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+					return safeError(`Unsupported protocol "${parsedUrl.protocol}". Only http: and https: are allowed.`);
+				}
+
+				const headerValues = params.headers ? Object.values(params.headers) : [];
+				const referencedNames = extractPlaceholderNames([params.url, params.body, ...headerValues]);
+
+				for (const name of referencedNames) {
+					const entry = store.get(name);
+					if (!entry) {
+						return safeError(
+							`Secret "${name}" is not loaded (or expired). Ask the user to run \`/secret ${name}\`.`,
+						);
+					}
+					if (!isHostAllowed(parsedUrl.hostname, entry.allowedHosts)) {
+						return safeError(
+							`Secret "${name}" is restricted to host(s) [${entry.allowedHosts?.join(", ")}] and cannot be sent to "${parsedUrl.hostname}".`,
+						);
+					}
+				}
+
+				const resolver = (name: string) => store.get(name)?.value ?? null;
+				let resolvedUrl: string;
+				const resolvedHeaders: Record<string, string> = {};
+				let resolvedBody: string | undefined;
+				const usedSecrets = new Set<string>();
+
+				try {
+					const u = resolvePlaceholders(params.url, resolver);
+					resolvedUrl = u.resolved;
+					u.used.forEach((n) => usedSecrets.add(n));
+
+					const finalUrl = new URL(resolvedUrl);
+					if (finalUrl.hostname !== parsedUrl.hostname) {
+						return safeError("Placeholders may not change the target hostname.");
+					}
+
+					if (params.headers) {
+						for (const [k, v] of Object.entries(params.headers)) {
+							const r = resolvePlaceholders(v, resolver);
+							resolvedHeaders[k] = r.resolved;
+							r.used.forEach((n) => usedSecrets.add(n));
+						}
+					}
+					if (params.body !== undefined) {
+						const b = resolvePlaceholders(params.body, resolver);
+						resolvedBody = b.resolved;
+						b.used.forEach((n) => usedSecrets.add(n));
+					}
+				} catch (err) {
+					return safeError(err instanceof Error ? err.message : String(err));
+				}
+
+				for (const name of usedSecrets) {
+					store.recordUse(name);
+				}
+
+				const timeoutMs = Math.min(params.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS, 120_000);
+				const controller = new AbortController();
+				const onAbort = () => controller.abort();
+				signal?.addEventListener("abort", onAbort, { once: true });
+				const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+				try {
+					const method = (params.method ?? "GET").toUpperCase();
+					const res = await fetch(resolvedUrl, {
+						method,
+						headers: resolvedHeaders,
+						body: method === "GET" || method === "HEAD" ? undefined : resolvedBody,
+						redirect: "manual",
+						signal: controller.signal,
+					});
+
+					const rawBody = await res.text();
+					const valuesToRedact = store.allValues();
+					const safeBody = truncateBytes(redactText(rawBody, valuesToRedact));
+
+					const respHeaders: string[] = [];
+					res.headers.forEach((v, k) => {
+						respHeaders.push(`${k}: ${redactText(v, valuesToRedact)}`);
+					});
+
+					const summary = [
+						`HTTP ${res.status} ${res.statusText} (${method} ${parsedUrl.origin}${parsedUrl.pathname})`,
+						usedSecrets.size > 0 ? `Secrets used: ${Array.from(usedSecrets).sort().join(", ")}` : undefined,
+						"",
+						respHeaders.join("\n"),
+						"",
+						safeBody,
+					]
+						.filter((line) => line !== undefined)
+						.join("\n");
+
+					return {
+						content: [{ type: "text", text: summary }],
+						details: {
+							action: "fetch",
+							status: res.status,
+							usedSecrets: Array.from(usedSecrets).sort(),
+						},
+					};
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					return safeError(`secret fetch failed: ${msg}`);
+				} finally {
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", onAbort);
+				}
+			}
+
+			// action === "exec"
+			if (!params.command || !params.secrets?.length || !params.reason) {
+				return safeError("action='exec' requires `command`, `secrets`, and `reason`.");
+			}
+
 			const normalizedNames: string[] = [];
 			const secretEnv: Record<string, string> = {};
 			const missing: string[] = [];
@@ -836,10 +827,9 @@ export default function secretsExtension(pi: ExtensionAPI) {
 				);
 			}
 
-			// 2. Require explicit interactive confirmation before giving a child process raw env access
 			if (!ctx.hasUI) {
 				return safeError(
-					"secret_exec requires an interactive TUI session to confirm before exposing secrets to a child process.",
+					"secret exec requires an interactive TUI session to confirm before exposing secrets to a child process.",
 				);
 			}
 
@@ -851,16 +841,15 @@ export default function secretsExtension(pi: ExtensionAPI) {
 				`Reason: ${params.reason}`,
 			].join("\n");
 
-			const approved = await ctx.ui.confirm("Confirm secret_exec", confirmMessage);
+			const approved = await ctx.ui.confirm("Confirm secret exec", confirmMessage);
 			if (!approved) {
-				return safeError("User declined secret_exec.");
+				return safeError("User declined secret exec.");
 			}
 
 			for (const name of normalizedNames) {
 				store.recordUse(name);
 			}
 
-			// 3. Execute command and scrub all active secret values from stdout & stderr
 			const timeoutMs = Math.min(params.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, 300_000);
 			const result = await runCommandWithSecrets({
 				command: params.command,
@@ -889,6 +878,7 @@ export default function secretsExtension(pi: ExtensionAPI) {
 				content: [{ type: "text", text: parts.join("\n") }],
 				isError: result.exitCode !== 0 || result.timedOut,
 				details: {
+					action: "exec",
 					exitCode: result.exitCode,
 					timedOut: result.timedOut,
 					secrets: normalizedNames,

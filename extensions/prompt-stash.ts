@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { oneLine as sharedOneLine } from "../lib/format.ts";
 
 const MAX_STASH = 20;
 const OPTCHAT_EVENT = "optchat:compaction";
@@ -64,9 +65,7 @@ function saveSessionStash(sessionId: string | undefined, stack: StashEntry[]): v
 }
 
 function oneLine(s: string, max = 80): string {
-	const flat = s.replace(/\s+/g, " ").trim();
-	if (flat.length <= max) return flat;
-	return `${flat.slice(0, max - 1)}…`;
+	return sharedOneLine(s, max);
 }
 
 function relativeTime(ts: number): string {

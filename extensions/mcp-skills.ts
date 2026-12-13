@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readJsonSafe } from "../lib/format.ts";
 
 /**
  * MCP Skills Sync Extension (`mcp-skills.ts`)
@@ -107,15 +108,6 @@ interface SyncSummary {
 	cachedFiles: number;
 	removedSkills: number;
 	error?: string;
-}
-
-function readJsonSafe<T>(filePath: string): T | null {
-	try {
-		if (!existsSync(filePath)) return null;
-		return JSON.parse(readFileSync(filePath, "utf8")) as T;
-	} catch {
-		return null;
-	}
 }
 
 function sanitizeSkillName(raw: string): string {

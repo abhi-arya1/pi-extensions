@@ -55,6 +55,7 @@ import {
 	writeGlobalStore,
 } from "../lib/automation-store.ts";
 import { nextCronTime, parseAtTime, parseCron } from "../lib/cron.ts";
+import { oneLine as sharedOneLine } from "../lib/format.ts";
 import { formatDurationHuman } from "../lib/time.ts";
 
 const STATUS_KEY = "active-automations";
@@ -116,8 +117,7 @@ function truncateText(text: string, maxChars: number): string {
 }
 
 function singleLine(text: string, max = 72): string {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+	return sharedOneLine(text, max);
 }
 
 function formatDuration(ms: number): string {
@@ -859,76 +859,189 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	// --- Tools ---
 
 	pi.registerTool({
-		name: "automation_create",
-		label: "Automation Create",
+		name: "automation",
+		label: "Automation",
 		description:
-			"Create a zero-token background automation that runs a codemode JS script, shell check, or prompt on a schedule (every/at/cron) or local HTTP webhook event, and only wakes the agent when needed. Supports scope='session' (default, survives /reload) or scope='global' (computer-level, persisted in ~/.pi/agent/automations.json).",
+			"Manage zero-token background automations (schedule: every/at/cron, or local HTTP webhook; task: codemode JS, shell check, or prompt; scope: 'session' or 'global'). Operations: op='create' | 'list' | 'toggle' (pause/resume/run_now) | 'delete'.",
 		parameters: Type.Object({
-			name: Type.String({ description: "Short human-readable name (e.g. 'PR #42 CI check', 'Morning triage')." }),
-			scope: Type.Optional(
-				Type.Union([Type.Literal("session"), Type.Literal("global")], {
-					description: "'session' (default, tied to this Pi session) or 'global' (computer-level across sessions).",
+			op: Type.Union(
+				[
+					Type.Literal("create"),
+					Type.Literal("list"),
+					Type.Literal("toggle"),
+					Type.Literal("delete"),
+				],
+				{
+					description:
+						"Operation: 'create' a new automation, 'list' existing ones, 'toggle' (pause/resume/run_now by id), or 'delete' (by id, 'all', or 'all-global').",
+				},
+			),
+			id: Type.Optional(
+				Type.String({
+					description: "[toggle|delete] Automation ID (e.g. 'auto-1', 'gauto-1'), or 'all' / 'all-global' for delete.",
 				}),
 			),
-			trigger: Type.Union([
-				Type.Object({
-					type: Type.Literal("every"),
-					intervalSec: Type.Number({ description: "Interval in seconds (min 5, max 86400)." }),
+			operation: Type.Optional(
+				Type.Union([Type.Literal("pause"), Type.Literal("resume"), Type.Literal("run_now")], {
+					description: "[toggle] Action to perform on the automation.",
 				}),
-				Type.Object({
-					type: Type.Literal("at"),
-					at: Type.String({ description: "One-shot time: 'in 15m', 'in 1h30m', ISO timestamp, or epoch ms." }),
+			),
+			name: Type.Optional(
+				Type.String({ description: "[create] Short human-readable name (e.g. 'PR #42 CI check', 'Morning triage')." }),
+			),
+			scope: Type.Optional(
+				Type.Union([Type.Literal("all"), Type.Literal("session"), Type.Literal("global")], {
+					description: "[create] 'session' (default) or 'global'. [list] 'all' (default), 'session', or 'global'.",
 				}),
-				Type.Object({
-					type: Type.Literal("cron"),
-					expression: Type.String({ description: "5-field cron (e.g. '0 9 * * 1-5') or @hourly/@daily/@weekly." }),
-					timeZone: Type.Optional(Type.String({ description: "Optional IANA timezone (e.g. 'America/Los_Angeles')." })),
-				}),
-				Type.Object({
-					type: Type.Literal("event"),
-					transport: Type.Literal("http"),
-					topic: Type.String({ description: "HTTP webhook path under /events/<topic> ('*' matches any topic)." }),
-					port: Type.Optional(Type.Number({ description: "Preferred 127.0.0.1 port for http transport." })),
-					eventFilter: Type.Optional(Type.String({ description: "Optional event name or dotted prefix filter." })),
-					matchRegex: Type.Optional(Type.String({ description: "Optional JS regex on raw event text." })),
-				}),
-			]),
-			action: Type.Union([
-				Type.Object({
-					type: Type.Literal("code"),
-					code: Type.String({
-						description:
-							"Async JS body run in QuickJS with zero LLM tokens. Has `state`, `now`, `runs`, `args`, `event`, `tools.bash`, `tools.read`, `tools.fetch`, and `tools.mcp__*`. Return nothing for a silent tick, or return `{ state?, done?, send?: { prompt, urgent? } }` (or a string) to wake the agent.",
+			),
+			trigger: Type.Optional(
+				Type.Union([
+					Type.Object({
+						type: Type.Literal("every"),
+						intervalSec: Type.Number({ description: "Interval in seconds (min 5, max 86400)." }),
 					}),
-					args: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-					timeoutSec: Type.Optional(Type.Number({ description: "Script timeout in seconds (default 30, max 120)." })),
-				}),
-				Type.Object({
-					type: Type.Literal("shell"),
-					command: Type.String({ description: "Shell command to run." }),
-					wakeOn: Type.Optional(
-						Type.Union([Type.Literal("change"), Type.Literal("exit_zero"), Type.Literal("regex")], {
-							description: "Wake condition (default 'change').",
+					Type.Object({
+						type: Type.Literal("at"),
+						at: Type.String({ description: "One-shot time: 'in 15m', 'in 1h30m', ISO timestamp, or epoch ms." }),
+					}),
+					Type.Object({
+						type: Type.Literal("cron"),
+						expression: Type.String({ description: "5-field cron (e.g. '0 9 * * 1-5') or @hourly/@daily/@weekly." }),
+						timeZone: Type.Optional(Type.String({ description: "Optional IANA timezone (e.g. 'America/Los_Angeles')." })),
+					}),
+					Type.Object({
+						type: Type.Literal("event"),
+						transport: Type.Literal("http"),
+						topic: Type.String({ description: "HTTP webhook path under /events/<topic> ('*' matches any topic)." }),
+						port: Type.Optional(Type.Number({ description: "Preferred 127.0.0.1 port for http transport." })),
+						eventFilter: Type.Optional(Type.String({ description: "Optional event name or dotted prefix filter." })),
+						matchRegex: Type.Optional(Type.String({ description: "Optional JS regex on raw event text." })),
+					}),
+				]),
+			),
+			action: Type.Optional(
+				Type.Union([
+					Type.Object({
+						type: Type.Literal("code"),
+						code: Type.String({
+							description:
+								"Async JS body run in QuickJS with zero LLM tokens. Has `state`, `now`, `runs`, `args`, `event`, `tools.bash`, `tools.read`, `tools.fetch`, and `tools.mcp__*`. Return nothing for a silent tick, or return `{ state?, done?, send?: { prompt, urgent? } }` (or a string) to wake the agent.",
 						}),
-					),
-					matchRegex: Type.Optional(Type.String({ description: "JS regex (required when wakeOn='regex')." })),
-					normalizeVolatile: Type.Optional(Type.Boolean({ description: "Strip timestamps/durations in 'change' mode (default true)." })),
-				}),
-				Type.Object({
-					type: Type.Literal("prompt"),
-					prompt: Type.String({ description: "Prompt delivered when the automation wakes the agent." }),
-				}),
-			]),
-			oneShot: Type.Optional(Type.Boolean({ description: "Auto-complete after the first wake." })),
-			urgent: Type.Optional(Type.Boolean({ description: "Steer immediately if busy instead of followUp (default false)." })),
-			minWakeIntervalSec: Type.Optional(Type.Number({ description: "Cooldown between wakes in seconds (default 15)." })),
-			maxDurationSec: Type.Optional(Type.Number({ description: "Auto-expire after N seconds (optional; omit for no expiry on global/cron)." })),
-			runImmediately: Type.Optional(Type.Boolean({ description: "Run once immediately after creation (default true for shell 'change' baseline, false otherwise)." })),
+						args: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+						timeoutSec: Type.Optional(Type.Number({ description: "Script timeout in seconds (default 30, max 120)." })),
+					}),
+					Type.Object({
+						type: Type.Literal("shell"),
+						command: Type.String({ description: "Shell command to run." }),
+						wakeOn: Type.Optional(
+							Type.Union([Type.Literal("change"), Type.Literal("exit_zero"), Type.Literal("regex")], {
+								description: "Wake condition (default 'change').",
+							}),
+						),
+						matchRegex: Type.Optional(Type.String({ description: "JS regex (required when wakeOn='regex')." })),
+						normalizeVolatile: Type.Optional(Type.Boolean({ description: "Strip timestamps/durations in 'change' mode (default true)." })),
+					}),
+					Type.Object({
+						type: Type.Literal("prompt"),
+						prompt: Type.String({ description: "Prompt delivered when the automation wakes the agent." }),
+					}),
+				]),
+			),
+			oneShot: Type.Optional(Type.Boolean({ description: "[create] Auto-complete after the first wake." })),
+			urgent: Type.Optional(Type.Boolean({ description: "[create] Steer immediately if busy instead of followUp (default false)." })),
+			minWakeIntervalSec: Type.Optional(Type.Number({ description: "[create] Cooldown between wakes in seconds (default 15)." })),
+			maxDurationSec: Type.Optional(Type.Number({ description: "[create] Auto-expire after N seconds (optional)." })),
+			runImmediately: Type.Optional(Type.Boolean({ description: "[create] Run once immediately after creation (default true for shell 'change' baseline)." })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			latestCtx = ctx;
+
+			if (params.op === "list") {
+				syncGlobalFromDisk();
+				const filter = params.scope ?? "all";
+				const items = allVisibleAutomations().filter((a) => filter === "all" || a.scope === filter);
+				if (items.length === 0) {
+					return { content: [{ type: "text", text: "No automations configured." }] };
+				}
+				const lines = items.map((a) => {
+					const next = a.status === "active" && a.nextRunAt ? ` · next ${formatDuration(a.nextRunAt - Date.now())}` : "";
+					const err = a.lastError ? ` · err: ${singleLine(a.lastError, 60)}` : "";
+					return `- [${a.id}] (${a.scope}, ${a.status}) ${a.name} — ${describeTrigger(a.trigger)} → ${describeAction(a.action)} · runs:${a.runs} wakes:${a.wakes}${next}${err}`;
+				});
+				lines.push(`\nGlobal leader: ${isGlobalLeader ? `this session (${ownerId})` : "another session"}`);
+				return { content: [{ type: "text", text: lines.join("\n") }] };
+			}
+
+			if (params.op === "toggle") {
+				if (!params.id || !params.operation) {
+					return {
+						content: [{ type: "text", text: "op='toggle' requires both `id` and `operation` ('pause' | 'resume' | 'run_now')." }],
+						isError: true,
+					};
+				}
+				syncGlobalFromDisk();
+				const rec = findById(params.id);
+				if (!rec) {
+					return { content: [{ type: "text", text: `Automation "${params.id}" not found.` }], isError: true };
+				}
+				if (params.operation === "pause") {
+					rec.status = "paused";
+					stopEventRuntime(rec.id);
+					saveRecord(rec);
+					return { content: [{ type: "text", text: `Paused ${rec.id} ("${rec.name}").` }] };
+				}
+				if (params.operation === "resume") {
+					rec.status = "active";
+					rec.consecutiveErrors = 0;
+					rec.lastError = undefined;
+					rec.nextRunAt = computeNextRunAt(rec.trigger, Date.now());
+					saveRecord(rec);
+					if (rec.trigger.type === "event") await ensureEventTransport(rec);
+					return { content: [{ type: "text", text: `Resumed ${rec.id} ("${rec.name}").` }] };
+				}
+				const outcome = await executeAutomation(rec);
+				return { content: [{ type: "text", text: `Ran ${rec.id} ("${rec.name}"): ${outcome}` }] };
+			}
+
+			if (params.op === "delete") {
+				if (!params.id) {
+					return {
+						content: [{ type: "text", text: "op='delete' requires `id` (automation ID, 'all', or 'all-global')." }],
+						isError: true,
+					};
+				}
+				syncGlobalFromDisk();
+				if (params.id === "all") {
+					const count = sessionAutos.size;
+					for (const id of [...sessionAutos.keys()]) stopEventRuntime(id);
+					sessionAutos.clear();
+					persistSession();
+					updateStatusBar();
+					return { content: [{ type: "text", text: `Deleted ${count} session automation(s).` }] };
+				}
+				if (params.id === "all-global") {
+					const count = globalAutos.size;
+					for (const id of [...globalAutos.keys()]) stopEventRuntime(id);
+					globalAutos.clear();
+					saveGlobalToDisk();
+					updateStatusBar();
+					return { content: [{ type: "text", text: `Deleted ${count} global automation(s).` }] };
+				}
+				if (!deleteById(params.id)) {
+					return { content: [{ type: "text", text: `Automation "${params.id}" not found.` }], isError: true };
+				}
+				return { content: [{ type: "text", text: `Deleted automation ${params.id}.` }] };
+			}
+
+			// op === "create"
+			if (!params.name || !params.trigger || !params.action) {
+				return {
+					content: [{ type: "text", text: "op='create' requires `name`, `trigger`, and `action`." }],
+					isError: true,
+				};
+			}
 			const now = Date.now();
-			const scope: AutomationScope = params.scope ?? "session";
+			const scope: AutomationScope = params.scope === "global" ? "global" : "session";
 
 			// Validate & normalize trigger
 			let trigger: AutomationTrigger;
@@ -1079,96 +1192,6 @@ export default function automationsExtension(pi: ExtensionAPI) {
 					},
 				],
 			};
-		},
-	});
-
-	pi.registerTool({
-		name: "automation_list",
-		label: "Automation List",
-		description: "List session and global automations with their status, trigger, action, run/wake counts, and next run time.",
-		parameters: Type.Object({
-			scope: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("session"), Type.Literal("global")])),
-		}),
-		async execute(_toolCallId, params) {
-			syncGlobalFromDisk();
-			const filter = params.scope ?? "all";
-			const items = allVisibleAutomations().filter((a) => filter === "all" || a.scope === filter);
-			if (items.length === 0) {
-				return { content: [{ type: "text", text: "No automations configured." }] };
-			}
-			const lines = items.map((a) => {
-				const next = a.status === "active" && a.nextRunAt ? ` · next ${formatDuration(a.nextRunAt - Date.now())}` : "";
-				const err = a.lastError ? ` · err: ${singleLine(a.lastError, 60)}` : "";
-				return `- [${a.id}] (${a.scope}, ${a.status}) ${a.name} — ${describeTrigger(a.trigger)} → ${describeAction(a.action)} · runs:${a.runs} wakes:${a.wakes}${next}${err}`;
-			});
-			lines.push(`\nGlobal leader: ${isGlobalLeader ? `this session (${ownerId})` : "another session"}`);
-			return { content: [{ type: "text", text: lines.join("\n") }] };
-		},
-	});
-
-	pi.registerTool({
-		name: "automation_toggle",
-		label: "Automation Toggle",
-		description: "Pause, resume, or immediately run an automation by ID.",
-		parameters: Type.Object({
-			id: Type.String({ description: "Automation ID (e.g. 'auto-1' or 'gauto-1')." }),
-			operation: Type.Union([Type.Literal("pause"), Type.Literal("resume"), Type.Literal("run_now")]),
-		}),
-		async execute(_toolCallId, params) {
-			syncGlobalFromDisk();
-			const rec = findById(params.id);
-			if (!rec) {
-				return { content: [{ type: "text", text: `Automation "${params.id}" not found.` }], isError: true };
-			}
-			if (params.operation === "pause") {
-				rec.status = "paused";
-				stopEventRuntime(rec.id);
-				saveRecord(rec);
-				return { content: [{ type: "text", text: `Paused ${rec.id} ("${rec.name}").` }] };
-			}
-			if (params.operation === "resume") {
-				rec.status = "active";
-				rec.consecutiveErrors = 0;
-				rec.lastError = undefined;
-				rec.nextRunAt = computeNextRunAt(rec.trigger, Date.now());
-				saveRecord(rec);
-				if (rec.trigger.type === "event") await ensureEventTransport(rec);
-				return { content: [{ type: "text", text: `Resumed ${rec.id} ("${rec.name}").` }] };
-			}
-			const outcome = await executeAutomation(rec);
-			return { content: [{ type: "text", text: `Ran ${rec.id} ("${rec.name}"): ${outcome}` }] };
-		},
-	});
-
-	pi.registerTool({
-		name: "automation_delete",
-		label: "Automation Delete",
-		description: "Delete an automation by ID, or pass id='all' (session only) or id='all-global'.",
-		parameters: Type.Object({
-			id: Type.String({ description: "Automation ID, 'all' (all session automations), or 'all-global'." }),
-		}),
-		async execute(_toolCallId, params) {
-			syncGlobalFromDisk();
-			if (params.id === "all") {
-				const count = sessionAutos.size;
-				for (const id of [...sessionAutos.keys()]) stopEventRuntime(id);
-				sessionAutos.clear();
-				persistSession();
-				updateStatusBar();
-				return { content: [{ type: "text", text: `Deleted ${count} session automation(s).` }] };
-			}
-			if (params.id === "all-global") {
-				const count = globalAutos.size;
-				for (const id of [...globalAutos.keys()]) stopEventRuntime(id);
-				globalAutos.clear();
-				saveGlobalToDisk();
-				updateStatusBar();
-				return { content: [{ type: "text", text: `Deleted ${count} global automation(s).` }] };
-			}
-			if (!deleteById(params.id)) {
-				return { content: [{ type: "text", text: `Automation "${params.id}" not found.` }], isError: true };
-			}
-			return { content: [{ type: "text", text: `Deleted automation ${params.id}.` }] };
 		},
 	});
 

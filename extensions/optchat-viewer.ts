@@ -21,6 +21,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { formatBytes as sharedFormatBytes, oneLine as sharedOneLine } from "../lib/format.ts";
 import { formatClockTime, formatDurationSpan } from "../lib/time.ts";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
@@ -133,9 +134,7 @@ function padRight(str: string, width: number): string {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)}KB`;
-  return `${bytes}B`;
+  return sharedFormatBytes(bytes, { roundKb: true });
 }
 
 function formatDuration(firstIso?: string, lastIso?: string): string {
@@ -147,7 +146,7 @@ function formatClock(iso?: string): string {
 }
 
 function oneLine(s: string): string {
-  return s.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  return sharedOneLine(s);
 }
 
 function resolveProfileName(ctx: ExtensionContext): string | null {

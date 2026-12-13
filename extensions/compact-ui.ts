@@ -4,6 +4,7 @@ import type {
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { formatBytes, formatCostUsd, oneLine as sharedOneLine } from "../lib/format.ts";
 import { formatDurationPrecise } from "../lib/time.ts";
 
 type ToolRenderer = ToolRenderers;
@@ -58,7 +59,7 @@ function formatDuration(ms?: number): string {
 }
 
 function formatCost(cost: number): string {
-	return `$${cost >= 0.01 ? cost.toFixed(2) : cost.toPrecision(2)}`;
+	return formatCostUsd(cost, { smallStyle: "precision" });
 }
 
 function shortHome(s: string): string {
@@ -68,9 +69,7 @@ function shortHome(s: string): string {
 }
 
 function oneLine(s: string, max = 96): string {
-	const flat = s.replace(/\s+/g, " ").trim();
-	if (flat.length <= max) return flat;
-	return `${flat.slice(0, max - 1)}…`;
+	return sharedOneLine(s, max);
 }
 
 function statusIcon(status: NestedCall["status"], theme: any): string {
@@ -88,28 +87,47 @@ function statusIcon(status: NestedCall["status"], theme: any): string {
 
 function summarizeArgs(toolName: string, args: any, max = 88): string {
 	if (!args || typeof args !== "object") return "";
-	if (toolName === "automation_create") {
-		const parts: string[] = [];
-		if (typeof args.name === "string") parts.push(args.name);
-		if (args.trigger?.type) {
-			const t = args.trigger;
-			const trig =
-				t.type === "every" ? `every ${t.intervalSec}s`
-				: t.type === "at" ? `at ${t.at}`
-				: t.type === "cron" ? `cron ${t.expression}`
-				: t.type === "event" ? `${t.transport}:${t.topic}`
-				: t.type;
-			parts.push(trig);
+	if (toolName === "automation") {
+		if (args.op === "create") {
+			const parts: string[] = ["create"];
+			if (typeof args.name === "string") parts.push(args.name);
+			if (args.trigger?.type) {
+				const t = args.trigger;
+				const trig =
+					t.type === "every" ? `every ${t.intervalSec}s`
+					: t.type === "at" ? `at ${t.at}`
+					: t.type === "cron" ? `cron ${t.expression}`
+					: t.type === "event" ? `${t.transport}:${t.topic}`
+					: t.type;
+				parts.push(trig);
+			}
+			if (args.action?.type) parts.push(`→ ${args.action.type}`);
+			if (args.scope === "global") parts.push("[global]");
+			return oneLine(parts.join(" · "), max);
 		}
-		if (args.action?.type) parts.push(`→ ${args.action.type}`);
-		if (args.scope === "global") parts.push("[global]");
+		if (args.op === "toggle") {
+			return oneLine(`${args.operation ?? "toggle"} ${args.id ?? ""}`.trim(), max);
+		}
+		if (args.op === "delete") {
+			return oneLine(`delete ${args.id ?? ""}`.trim(), max);
+		}
+		if (args.op === "list") {
+			return args.scope && args.scope !== "all" ? `list (${args.scope})` : "list";
+		}
+	}
+	if (toolName === "goal") {
+		const parts: string[] = [];
+		if (typeof args.action === "string") parts.push(args.action);
+		if (typeof args.status === "string") parts.push(`status=${args.status}`);
+		if (typeof args.objective === "string") parts.push(args.objective);
 		if (parts.length > 0) return oneLine(parts.join(" · "), max);
 	}
-	if (toolName === "automation_toggle" && typeof args.id === "string") {
-		return oneLine(`${args.operation ?? ""} ${args.id}`.trim(), max);
-	}
-	if (toolName === "automation_delete" && typeof args.id === "string") {
-		return oneLine(args.id, max);
+	if (toolName === "secret") {
+		const parts: string[] = [];
+		if (typeof args.action === "string") parts.push(args.action);
+		if (typeof args.url === "string") parts.push(args.url);
+		if (typeof args.command === "string") parts.push(shortHome(args.command));
+		if (parts.length > 0) return oneLine(parts.join(" "), max);
 	}
 	if (typeof args.path === "string") {
 		const p = shortHome(args.path);
@@ -521,8 +539,9 @@ function buildAskQuestionsRenderer(fallback: ToolRenderer | undefined): ToolRend
 function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefined): ToolRenderer {
 	const formatCmdArgs = (args: any): string => {
 		if (!args || typeof args !== "object") return "";
-		if (toolName === "cmd_zoom") {
-			const parts: string[] = [];
+		const action = typeof args.action === "string" ? args.action : "";
+		if (action === "zoom") {
+			const parts: string[] = ["zoom"];
 			if (typeof args.id === "string") parts.push(args.id);
 			if (typeof args.grep === "string") parts.push(`grep=${oneLine(args.grep, 32)}`);
 			else if (typeof args.offset === "number") {
@@ -533,18 +552,18 @@ function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefin
 			}
 			return parts.join(" · ");
 		}
-		if (toolName === "cmd_kill") {
+		if (action === "kill") {
 			if (typeof args.id === "string") {
-				return args.force ? `${args.id} (SIGKILL)` : args.id;
+				return `kill ${args.id}${args.force ? " (SIGKILL)" : ""}`;
 			}
+			return "kill";
 		}
-		return "";
-	};
-
-	const formatBytesCompact = (n: number): string => {
-		if (n < 1024) return `${n}B`;
-		if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
-		return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+		if (action === "wait") {
+			const ids = Array.isArray(args.ids) ? args.ids.join(",") : typeof args.id === "string" ? args.id : "";
+			return `wait ${ids}`.trim();
+		}
+		if (action === "list") return "list";
+		return action;
 	};
 
 	return {
@@ -599,15 +618,16 @@ function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefin
 			}
 
 			let meta = "";
-			if (toolName === "cmd_zoom" && details) {
+			const action = details?.action ?? context.args?.action;
+			if (action === "zoom" && details) {
 				const st =
 					details.status === "running"
 						? theme.fg("accent", `running ${details.elapsed ?? ""}`.trim())
 						: theme.fg("muted", `exited(${details.signal ?? details.exitCode ?? 0}) ${details.elapsed ?? ""}`.trim());
-				const size = typeof details.totalBytes === "number" ? theme.fg("dim", formatBytesCompact(details.totalBytes)) : "";
+				const size = typeof details.totalBytes === "number" ? theme.fg("dim", formatBytes(details.totalBytes)) : "";
 				const sep = theme.fg("dim", " · ");
 				meta = ` ${[st, size].filter(Boolean).join(sep)}`;
-			} else if (toolName === "cmd_list" && details) {
+			} else if (action === "list" && details) {
 				const total = Number(details.total ?? 0);
 				const running = Number(details.running ?? 0);
 				const exited = Number(details.exited ?? 0);
@@ -619,7 +639,7 @@ function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefin
 					if (exited > 0) parts.push(theme.fg("dim", `${exited} exited`));
 					meta = ` ${parts.join(theme.fg("dim", ", "))}`;
 				}
-			} else if (toolName === "cmd_kill" && details) {
+			} else if (action === "kill" && details) {
 				if (details.alreadyExited) {
 					meta = ` ${theme.fg("dim", `already exited (${details.exitCode ?? 0})`)}`;
 				} else if (details.ok) {
@@ -767,7 +787,7 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		if (toolName === "codemode") return buildCodemodeRenderer(fallback);
 		if (toolName === "ask_questions") return buildAskQuestionsRenderer(fallback);
 		if (toolName === "tla_check" || toolName === "tla_conform") return fallback;
-		if (toolName === "cmd_zoom" || toolName === "cmd_list" || toolName === "cmd_kill") {
+		if (toolName === "cmd") {
 			return buildCmdToolRenderer(toolName, fallback);
 		}
 		return buildGenericCompactRenderer(toolName, fallback);

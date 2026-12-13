@@ -28,6 +28,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { readJsonSafe } from "./format.ts";
 
 export interface AutomationCodeInput {
 	state: unknown;
@@ -186,12 +187,7 @@ function getPiAgentDir(): string {
 }
 
 function readJsonFile<T>(filePath: string): T | null {
-	if (!existsSync(filePath)) return null;
-	try {
-		return JSON.parse(readFileSync(filePath, "utf8")) as T;
-	} catch {
-		return null;
-	}
+	return readJsonSafe<T>(filePath);
 }
 
 async function getAccessTokenForServer(serverName: string, serverUrl: string): Promise<string | null> {

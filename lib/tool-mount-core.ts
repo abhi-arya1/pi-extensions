@@ -34,9 +34,7 @@ export const CORE_TOOL_NAMES = new Set<string>([
 	"mount_tools",
 	"probe",
 	"statusbar",
-	"goal_get",
-	"goal_create",
-	"goal_update",
+	"goal",
 ]);
 
 /**
@@ -45,8 +43,8 @@ export const CORE_TOOL_NAMES = new Set<string>([
 export const DEFAULT_TOOL_BUNDLES: ToolBundleDef[] = [
 	{
 		id: "bg",
-		description: "Background bash command inspection & control (cmd_zoom, cmd_wait, cmd_list, cmd_kill)",
-		patterns: ["cmd_*"],
+		description: "Background bash command inspection & control (cmd: list, zoom, wait, kill)",
+		patterns: ["cmd"],
 	},
 	{
 		id: "web",
@@ -60,13 +58,13 @@ export const DEFAULT_TOOL_BUNDLES: ToolBundleDef[] = [
 	},
 	{
 		id: "automations",
-		description: "Scheduled & webhook background automations (automation_*)",
-		patterns: ["automation_*"],
+		description: "Scheduled & webhook background automations (automation: create, list, toggle, delete)",
+		patterns: ["automation"],
 	},
 	{
 		id: "secrets",
-		description: "One-off RAM secret HTTP fetch & shell injection (secret_*)",
-		patterns: ["secret_*"],
+		description: "One-off RAM secret HTTP fetch & shell injection (secret: list, fetch, exec)",
+		patterns: ["secret"],
 	},
 	{
 		id: "tla",

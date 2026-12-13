@@ -1,8 +1,10 @@
 /**
  * Pure core logic for `statusbar.ts` — tqdm-style live progress bar for
- * long-horizon tasks. Zero Pi runtime dependencies so it is fast to test.
+ * long-horizon tasks, with smooth ease-out tweening between progress states.
+ * Zero Pi runtime dependencies so it is fast to test.
  */
 
+import { oneLine } from "./format.ts";
 import { formatDurationClock } from "./time.ts";
 
 export type StatusbarPhase = "running" | "done" | "error";
@@ -26,6 +28,13 @@ export interface StatusbarState {
 	phase: StatusbarPhase;
 }
 
+export interface StatusbarTween {
+	fromPct: number;
+	toPct: number;
+	startedAt: number;
+	durationMs: number;
+}
+
 export interface StatusbarRenderOptions {
 	width: number;
 	nowMs?: number;
@@ -33,6 +42,11 @@ export interface StatusbarRenderOptions {
 	barWidth?: number;
 	/** Frame counter for indeterminate pulse animation. */
 	frame?: number;
+	/**
+	 * Optional animated percentage override (0..100, may be fractional for
+	 * sub-cell block rendering during smooth prev_state → new_state transitions).
+	 */
+	displayPercent?: number | null;
 }
 
 export interface StatusbarPalette {
@@ -59,8 +73,13 @@ export const PLAIN_PALETTE: StatusbarPalette = {
 	warning: (s) => s,
 };
 
+export const DEFAULT_TWEEN_DURATION_MS = 450;
+
+/** Eighth-block glyphs for silky sub-cell fill during animation. */
+const SUB_BLOCKS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+
 export function sanitizeOneLine(text: string): string {
-	return text.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+	return oneLine(text);
 }
 
 export function formatDurationCompact(sec: number): string {
@@ -74,6 +93,47 @@ export function computePercent(state: StatusbarState): number | null {
 	}
 	const clamped = Math.max(0, Math.min(state.total, state.current));
 	return Math.round((clamped / state.total) * 100);
+}
+
+/**
+ * Exact (unrounded) percentage in [0, 100], or null if indeterminate.
+ */
+export function computeExactPercent(state: StatusbarState): number | null {
+	if (state.phase === "done") return 100;
+	if (typeof state.total !== "number" || !Number.isFinite(state.total) || state.total <= 0) {
+		return null;
+	}
+	const clamped = Math.max(0, Math.min(state.total, state.current));
+	return (clamped / state.total) * 100;
+}
+
+/**
+ * Cubic ease-out: fast, eager launch that settles gently onto the target.
+ */
+export function easeOutCubic(t: number): number {
+	const c = Math.max(0, Math.min(1, t));
+	return 1 - (1 - c) ** 3;
+}
+
+/**
+ * Sample an active tween at `nowMs`. Returns `{ percent, done }`.
+ */
+export function sampleTween(
+	tween: StatusbarTween,
+	nowMs: number,
+): { percent: number; done: boolean } {
+	if (tween.durationMs <= 0 || nowMs >= tween.startedAt + tween.durationMs) {
+		return { percent: tween.toPct, done: true };
+	}
+	if (nowMs <= tween.startedAt) {
+		return { percent: tween.fromPct, done: false };
+	}
+	const t = (nowMs - tween.startedAt) / tween.durationMs;
+	const eased = easeOutCubic(t);
+	return {
+		percent: tween.fromPct + (tween.toPct - tween.fromPct) * eased,
+		done: false,
+	};
 }
 
 /**
@@ -100,9 +160,10 @@ export function computeRemainingSec(state: StatusbarState, nowMs: number): numbe
 }
 
 /**
- * Build a crisp block-character tqdm bar (`━` / `─` or `█` / `░`).
- * Uses `█` + `░` for high visual contrast like classic tqdm, or a sliding
- * highlight pulse when progress is indeterminate.
+ * Build a crisp block-character tqdm bar (`█` / `░`).
+ * When `subCell` is true (during active animation), renders fractional
+ * eighth-block leading tips (`▏▎▍▌▋▊▉`) so the bar glides smoothly cell-by-cell.
+ * When indeterminate (`percent === null`), renders a bouncing highlight pulse.
  */
 export function buildBarTrack(
 	percent: number | null,
@@ -110,13 +171,28 @@ export function buildBarTrack(
 	phase: StatusbarPhase,
 	frame: number,
 	palette: StatusbarPalette,
+	subCell = false,
 ): string {
 	const w = Math.max(4, barWidth);
 	const fillColor =
 		phase === "done" ? palette.success : phase === "error" ? palette.error : palette.filled;
 
 	if (percent !== null) {
-		const filledCount = Math.max(0, Math.min(w, Math.round((percent / 100) * w)));
+		const clampedPct = Math.max(0, Math.min(100, percent));
+		if (subCell && clampedPct > 0 && clampedPct < 100) {
+			const exactCells = (clampedPct / 100) * w;
+			const fullCells = Math.floor(exactCells);
+			const frac = exactCells - fullCells;
+			const subIdx = Math.min(SUB_BLOCKS.length - 1, Math.floor(frac * SUB_BLOCKS.length));
+			const hasPartial = subIdx > 0 && fullCells < w;
+			const partialChar = hasPartial ? SUB_BLOCKS[subIdx] : "";
+			const emptyCount = Math.max(0, w - fullCells - (hasPartial ? 1 : 0));
+			return (
+				fillColor("█".repeat(fullCells) + partialChar) +
+				palette.empty("░".repeat(emptyCount))
+			);
+		}
+		const filledCount = Math.max(0, Math.min(w, Math.round((clampedPct / 100) * w)));
 		const emptyCount = w - filledCount;
 		return fillColor("█".repeat(filledCount)) + palette.empty("░".repeat(emptyCount));
 	}
@@ -154,7 +230,9 @@ export function renderStatusbarLine(
 	const endMs = state.phase === "running" ? nowMs : (state.endedAt ?? nowMs);
 	const elapsedSec = Math.max(0, (endMs - state.startedAt) / 1000);
 	const remainingSec = computeRemainingSec(state, nowMs);
-	const pct = computePercent(state);
+	const hasOverride = opts.displayPercent !== undefined;
+	const rawPct = hasOverride ? opts.displayPercent : computePercent(state);
+	const pct = rawPct !== null ? Math.round(Math.max(0, Math.min(100, rawPct))) : null;
 
 	const narrow = opts.width < 72;
 	const barWidth = opts.barWidth ?? (narrow ? 10 : opts.width < 100 ? 14 : 20);
@@ -170,7 +248,8 @@ export function renderStatusbarLine(
 	const pctLeadPlain = pctStr ? `${pctStr} ` : "";
 	const pctLeadStyled = pctStyled ? `${pctStyled} ` : "";
 
-	const track = buildBarTrack(pct, barWidth, state.phase, opts.frame ?? 0, palette);
+	// Use fractional sub-cell blocks only when actively tweening (displayPercent passed)
+	const track = buildBarTrack(rawPct, barWidth, state.phase, opts.frame ?? 0, palette, hasOverride);
 
 	const countStr =
 		typeof state.total === "number" && state.total > 0
@@ -180,8 +259,13 @@ export function renderStatusbarLine(
 				: "";
 
 	const elapsedStr = formatDurationCompact(elapsedSec);
-	const remStr = remainingSec !== null ? formatDurationCompact(remainingSec) : "??:??";
-	const timeStr = `[${elapsedStr}<${remStr}]`;
+	let timeStr: string;
+	if (state.phase === "running" && remainingSec !== null) {
+		const estTotalSec = Math.max(elapsedSec, elapsedSec + remainingSec);
+		timeStr = `[${elapsedStr}/~${formatDurationCompact(estTotalSec)}]`;
+	} else {
+		timeStr = `[${elapsedStr}]`;
+	}
 
 	const sepIcon =
 		state.phase === "done"

@@ -20,10 +20,9 @@ const ALL_TOOLS = [
 	"session_state",
 	"mount_tools",
 	"probe",
-	"cmd_zoom",
-	"cmd_wait",
-	"cmd_list",
-	"cmd_kill",
+	"statusbar",
+	"goal",
+	"cmd",
 	"web_search",
 	"fetch_content",
 	"get_search_content",
@@ -31,9 +30,8 @@ const ALL_TOOLS = [
 	"spawn",
 	"tell",
 	"models",
-	"automation_create",
-	"automation_list",
-	"secret_fetch",
+	"automation",
+	"secret",
 	"tla_check",
 	"tla_conform",
 	"ask_questions",
@@ -46,10 +44,13 @@ describe("tool-mount-core", () => {
 		const slim = computeSlimToolSet(ALL_TOOLS);
 		assert.ok(slim.includes("bash"));
 		assert.ok(slim.includes("mount_tools"));
+		assert.ok(slim.includes("statusbar"));
+		assert.ok(slim.includes("goal"));
 		assert.ok(!slim.includes("tla_check"));
 		assert.ok(!slim.includes("web_search"));
+		assert.ok(!slim.includes("cmd"));
 		assert.ok(slim.includes("probe"));
-		assert.strictEqual(slim.length, 11);
+		assert.strictEqual(slim.length, 13);
 	});
 
 	it("mounts and unmounts bundles and individual tools while protecting mount_tools", () => {
@@ -66,9 +67,9 @@ describe("tool-mount-core", () => {
 		assert.deepStrictEqual(m3.nextActive, slim);
 	});
 
-	it("resolves wildcards and 'all'", () => {
-		const res = resolveToolsToMount(["cmd_*"], ALL_TOOLS);
-		assert.deepStrictEqual(res.matched, ["cmd_zoom", "cmd_wait", "cmd_list", "cmd_kill"]);
+	it("resolves wildcards, bundles, and 'all'", () => {
+		const res = resolveToolsToMount(["tla_*", "bg", "automations", "secrets"], ALL_TOOLS);
+		assert.deepStrictEqual(res.matched, ["tla_check", "tla_conform", "cmd", "automation", "secret"]);
 		const all = resolveToolsToMount(["all"], ALL_TOOLS);
 		assert.strictEqual(all.matched.length, ALL_TOOLS.length);
 	});
@@ -76,7 +77,7 @@ describe("tool-mount-core", () => {
 	it("formats bundle inventory and searches skills by relevance", () => {
 		const slim = computeSlimToolSet(ALL_TOOLS);
 		const inv = formatBundleInventory(slim, ALL_TOOLS);
-		assert.match(inv, /Active \(11\/30\)/);
+		assert.match(inv, /Active \(13\/28\)/);
 		assert.match(inv, /- tla \[unmounted\]: tla_check, tla_conform/);
 
 		const skills = [

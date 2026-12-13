@@ -7,6 +7,7 @@
  * time / cost / context / token budgets (no arbitrary max-turns cap).
  */
 
+import { formatCostUsd as sharedFormatCostUsd, formatTokensCompact as sharedFormatTokensCompact } from "./format.ts";
 import { formatDurationHuman, parseDurationMs } from "./time.ts";
 
 export { parseDurationMs };
@@ -253,16 +254,11 @@ export function parseGoalCommand(rawArgs: string): GoalParseResult {
 }
 
 export function formatTokensCompact(n: number): string {
-	if (!Number.isFinite(n) || n <= 0) return "0";
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-	return String(Math.round(n));
+	return sharedFormatTokensCompact(n, { compactThousands: false });
 }
 
 export function formatCostUsd(usd: number): string {
-	if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
-	if (usd < 0.01) return `$${usd.toFixed(4)}`;
-	return `$${usd.toFixed(2)}`;
+	return sharedFormatCostUsd(usd);
 }
 
 export function formatGoalDuration(ms: number): string {
@@ -361,7 +357,7 @@ export function evaluateGoalBudgets(
 }
 
 /**
- * Format a compact summary of active budgets + live usage for prompts, status, and `goal_get`.
+ * Format a compact summary of active budgets + live usage for prompts, status, and `goal({ action: "get" })`.
  */
 export function formatGoalUsageSummary(
 	goal: GoalState,
@@ -403,7 +399,7 @@ export function formatGoalUsageSummary(
 }
 
 /**
- * Evaluate whether `goal_update` is allowed to transition to `nextStatus`.
+ * Evaluate whether `goal({ action: "update" })` is allowed to transition to `nextStatus`.
  * Mirrors Codex's `spec.rs` anti-premature-exit rules:
  * - Model may set `complete`, `blocked`, or `paused` (only if user asked).
  * - `blocked` requires at least 3 consecutive goal turns hitting the same blocker.
@@ -445,7 +441,7 @@ export function buildGoalSystemAddendum(
 	const usageSummary = formatGoalUsageSummary(goal, metrics);
 	const verifyLine = goal.verifyCmd
 		? `\n- **Required verification command:** \`${goal.verifyCmd}\` — run and verify it passes against the current workspace before marking the goal complete.`
-		: "\n- **Verification command:** None set yet. You may set a concrete `verifyCmd` via `goal_update({ verifyCmd: \"...\" })` if there is a clear test/build/check command for this objective.";
+		: "\n- **Verification command:** None set yet. You may set a concrete `verifyCmd` via `goal({ action: \"update\", verifyCmd: \"...\" })` if there is a clear test/build/check command for this objective.";
 
 	return [
 		"<active_goal>",
@@ -459,9 +455,9 @@ export function buildGoalSystemAddendum(
 		"- **Clarify upfront when genuinely ambiguous:** At the start of a goal (before committing to major irreversible choices or if critical requirements/credentials/constraints are missing), you MAY use `ask_questions` once to resolve genuine ambiguity so you can execute cleanly end-to-end. Once answered, do not interrupt the user again unless truly blocked.",
 		"- **Pair with `statusbar`:** Keep the live `statusbar` tool updated as you move through phases/steps so the user can see progress, elapsed time, and ETA at a glance.",
 		"- **Hark (judgment, not spam):** Use Hark (`tools.hark.*` per the `notify-abhi` skill) intelligently when it is actually useful to the user — e.g. when a long goal completes, hits a genuine blocker that needs human action, or reaches a major milestone worth knowing about. Never treat Hark as a mandatory per-turn ping.",
-		"- **No scope shrinking & real completion audit:** Before calling `goal_update({ status: \"complete\" })`, inspect the actual current workspace/tests/state and verify every requirement is genuinely satisfied (uncertainty = not achieved)." +
+		"- **No scope shrinking & real completion audit:** Before calling `goal({ action: \"update\", status: \"complete\" })`, inspect the actual current workspace/tests/state and verify every requirement is genuinely satisfied (uncertainty = not achieved)." +
 			verifyLine,
-		"- **Tools:** Use `goal_get` to inspect status/budgets. Use `goal_update` to mark `complete`, `blocked` (only after 3 consecutive goal turns on the exact same genuine blocker), `paused` (only if the user explicitly asks), set/update `verifyCmd`, or adjust time/cost/context/token budgets when the user asks.",
+		"- **Tools:** Use `goal({ action: \"get\" })` to inspect status/budgets. Use `goal({ action: \"update\", ... })` to mark `complete`, `blocked` (only after 3 consecutive goal turns on the exact same genuine blocker), `paused` (only if the user explicitly asks), set/update `verifyCmd`, or adjust time/cost/context/token budgets when the user asks.",
 		"</active_goal>",
 	].join("\n");
 }
@@ -478,7 +474,7 @@ export function buildGoalContinuationPrompt(
 	const usageSummary = formatGoalUsageSummary(goal, metrics);
 
 	const header = budgetEval.anyExceeded
-		? `Goal budget reached (${budgetEval.exceededReasons.join(", ")}). Wrap up cleanly on this turn, verify what is complete vs remaining, and report clearly (call \`goal_update({ status: "complete" })\` if done, or summarize remaining work clearly).`
+		? `Goal budget reached (${budgetEval.exceededReasons.join(", ")}). Wrap up cleanly on this turn, verify what is complete vs remaining, and report clearly (call \`goal({ action: "update", status: "complete" })\` if done, or summarize remaining work clearly).`
 		: `Continue working on the active goal (${usageSummary}).`;
 
 	const verifyHint = goal.verifyCmd
@@ -496,9 +492,9 @@ export function buildGoalContinuationPrompt(
 		"- Treat the current workspace and live external state as authoritative — inspect before relying on earlier assumptions.",
 		"- Make concrete forward progress (or poll/check a live background handle if waiting on one) and update `statusbar` to reflect the current phase.",
 		"- Do not shrink or substitute an easier goal. Do not ask the user routine check-in questions.",
-		"- Only call `goal_update({ status: \"complete\", summary: \"...\" })` after a full completion audit verifying every requirement against current evidence." +
+		"- Only call `goal({ action: \"update\", status: \"complete\", summary: \"...\" })` after a full completion audit verifying every requirement against current evidence." +
 			verifyHint,
-		"- If you are genuinely stuck on the exact same blocker across 3 consecutive goal turns, call `goal_update({ status: \"blocked\", blocker: \"...\" })` and consider notifying the user via Hark if human intervention is needed.",
+		"- If you are genuinely stuck on the exact same blocker across 3 consecutive goal turns, call `goal({ action: \"update\", status: \"blocked\", blocker: \"...\" })` and consider notifying the user via Hark if human intervention is needed.",
 	].join("\n");
 }
 

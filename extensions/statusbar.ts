@@ -1,12 +1,13 @@
 /**
  * `statusbar` — tqdm-style live progress bar above the composer for
- * long-horizon tasks.
+ * long-horizon tasks, with smooth ease-out animations between state updates.
  *
  * Exposes the `statusbar` tool so the agent can report structured progress
  * (percentage / step count, elapsed time, auto-estimated or explicit ETA, and
  * a one-line current activity). Renders as a single compact line directly
  * above the Pi editor (`placement: "aboveEditor"`), ticking every second so
- * elapsed time and ETA stay live even during slow tool calls.
+ * elapsed time and ETA stay live even during slow tool calls, and running a
+ * smooth ~25fps ease-out tween whenever progress changes from prev_state → new_state.
  *
  * Also supports `/statusbar [clear|status]` for manual inspection/clearing.
  */
@@ -15,17 +16,22 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import {
+	computeExactPercent,
 	computePercent,
 	computeRemainingSec,
+	DEFAULT_TWEEN_DURATION_MS,
 	formatDurationCompact,
 	renderStatusbarLine,
+	sampleTween,
 	sanitizeOneLine,
 	type StatusbarPalette,
 	type StatusbarState,
+	type StatusbarTween,
 } from "../lib/statusbar-core.ts";
 
 const WIDGET_KEY = "statusbar-tqdm";
 const DONE_AUTO_CLEAR_MS = 6_000;
+const ANIM_FRAME_MS = 40; // ~25fps smooth tween, auto-stops immediately when settled
 
 const StatusbarParams = Type.Object({
 	action: Type.Union(
@@ -87,7 +93,9 @@ function themeToPalette(theme: Theme): StatusbarPalette {
 
 export default function statusbarExtension(pi: ExtensionAPI) {
 	let state: StatusbarState | null = null;
+	let tween: StatusbarTween | null = null;
 	let tickTimer: ReturnType<typeof setInterval> | undefined;
+	let animTimer: ReturnType<typeof setInterval> | undefined;
 	let autoClearTimer: ReturnType<typeof setTimeout> | undefined;
 	let requestRender: (() => void) | undefined;
 	let lastCtx: ExtensionContext | undefined;
@@ -100,6 +108,14 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		}
 	};
 
+	const stopAnim = () => {
+		if (animTimer) {
+			clearInterval(animTimer);
+			animTimer = undefined;
+		}
+		tween = null;
+	};
+
 	const stopAutoClear = () => {
 		if (autoClearTimer) {
 			clearTimeout(autoClearTimer);
@@ -107,8 +123,46 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		}
 	};
 
+	const currentVisualPercent = (now: number): number | null => {
+		if (tween) {
+			return sampleTween(tween, now).percent;
+		}
+		return state ? computeExactPercent(state) : null;
+	};
+
+	const startTween = (fromPct: number | null, toPct: number | null, now: number) => {
+		if (fromPct === null || toPct === null || Math.abs(toPct - fromPct) < 0.25) {
+			stopAnim();
+			return;
+		}
+		// Scale duration slightly by distance so small jumps feel snappy and big jumps glide
+		const delta = Math.abs(toPct - fromPct);
+		const durationMs = Math.max(220, Math.min(650, Math.round(DEFAULT_TWEEN_DURATION_MS * (0.65 + delta / 100))));
+		tween = {
+			fromPct,
+			toPct,
+			startedAt: now,
+			durationMs,
+		};
+		if (!animTimer) {
+			animTimer = setInterval(() => {
+				if (!state || !tween) {
+					stopAnim();
+					return;
+				}
+				const sample = sampleTween(tween, Date.now());
+				if (sample.done) {
+					stopAnim();
+				}
+				requestRender?.();
+			}, ANIM_FRAME_MS);
+			animTimer.unref?.();
+		}
+	};
+
 	const unmountWidget = (ctx?: ExtensionContext) => {
 		stopTick();
+		stopAnim();
 		stopAutoClear();
 		state = null;
 		requestRender = undefined;
@@ -134,10 +188,20 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 					invalidate() {},
 					render(width: number): string[] {
 						if (!state) return [];
+						const now = Date.now();
+						let displayPercent: number | null | undefined;
+						if (tween) {
+							const s = sampleTween(tween, now);
+							displayPercent = s.percent;
+							if (s.done) {
+								stopAnim();
+								displayPercent = undefined;
+							}
+						}
 						const usableWidth = Math.max(10, width - 1);
 						const line = renderStatusbarLine(
 							state,
-							{ width: usableWidth, nowMs: Date.now(), frame },
+							{ width: usableWidth, nowMs: now, frame, displayPercent },
 							palette,
 						);
 						return [truncateToWidth(` ${line}`, width, ellipsis)];
@@ -176,11 +240,12 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		name: "statusbar",
 		label: "Statusbar",
 		description:
-			"Show or update a tqdm-style live progress bar above the composer for long-horizon/multi-step tasks (displays % bar, step count, elapsed time, ETA, and one-line current activity). Call with action='start' at the start of any multi-step task, 'update' as steps progress, and 'finish' (or 'clear') when done.",
+			"Show or update a tqdm-style live progress bar above the composer for long-horizon/multi-step tasks (displays animated % bar, step count, elapsed time, ETA, and one-line current activity). Call with action='start' at the start of any multi-step task, 'update' as steps progress, and 'finish' (or 'clear') when done.",
 		parameters: StatusbarParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			lastCtx = ctx;
 			const now = Date.now();
+			const prevPct = currentVisualPercent(now);
 
 			if (params.action === "clear") {
 				unmountWidget(ctx);
@@ -192,6 +257,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 
 			if (params.action === "start" || !state) {
 				stopAutoClear();
+				stopAnim();
 				frame = 0;
 				state = {
 					label: params.label ? sanitizeOneLine(params.label) : undefined,
@@ -202,6 +268,10 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 					etaSec: params.etaSec,
 					phase: "running",
 				};
+				const targetPct = computeExactPercent(state);
+				if (targetPct !== null && targetPct > 0) {
+					startTween(0, targetPct, now);
+				}
 				mountWidget(ctx);
 				requestRender?.();
 			} else if (params.action === "update") {
@@ -213,6 +283,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 				if (params.etaSec !== undefined) state.etaSec = params.etaSec;
 				state.phase = "running";
 				state.endedAt = undefined;
+				startTween(prevPct, computeExactPercent(state), now);
 				if (!requestRender) mountWidget(ctx);
 				requestRender?.();
 			} else if (params.action === "finish") {
@@ -227,6 +298,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 				state.phase = "done";
 				state.endedAt = now;
 				state.etaSec = 0;
+				startTween(prevPct, 100, now);
 				if (!requestRender) mountWidget(ctx);
 				requestRender?.();
 				scheduleAutoClear(ctx);
@@ -235,6 +307,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 				if (params.label !== undefined) state.label = sanitizeOneLine(params.label);
 				state.phase = "error";
 				state.endedAt = now;
+				stopAnim();
 				if (!requestRender) mountWidget(ctx);
 				requestRender?.();
 				scheduleAutoClear(ctx);
@@ -268,11 +341,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 						? ` ${args.current}`
 						: "";
 			const desc = args?.activity ? ` ${sanitizeOneLine(String(args.activity))}` : "";
-			return new Text(
-				theme.fg("dim", `statusbar ${act}${count}${desc}`),
-				0,
-				0,
-			);
+			return new Text(theme.fg("dim", `statusbar ${act}${count}${desc}`), 0, 0);
 		},
 
 		renderResult(result, _opts, theme) {
@@ -319,21 +388,27 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 			| undefined;
 		if (!payload || !lastCtx) return;
 		const now = Date.now();
+		const prevPct = currentVisualPercent(now);
 		if (payload.action === "clear") {
 			unmountWidget(lastCtx);
 			return;
 		}
 		if (payload.action === "start" || !state) {
+			stopAnim();
 			state = {
 				phase: payload.action === "error" ? "error" : payload.action === "finish" ? "done" : "running",
 				label: payload.label,
 				activity: payload.activity ?? "",
-				current: payload.current,
+				current: payload.current ?? 0,
 				total: payload.total,
 				startedAt: now,
 				endedAt: payload.action === "finish" || payload.action === "error" ? now : undefined,
 				etaSec: payload.etaSec,
 			};
+			const targetPct = computeExactPercent(state);
+			if (targetPct !== null && targetPct > 0) {
+				startTween(0, targetPct, now);
+			}
 			mountWidget(lastCtx);
 			if (state.phase === "done" || state.phase === "error") {
 				scheduleAutoClear(lastCtx);
@@ -350,46 +425,49 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 			state.endedAt = now;
 			if (typeof state.total === "number" && state.total > 0) state.current = state.total;
 			state.etaSec = 0;
+			startTween(prevPct, 100, now);
 			mountWidget(lastCtx);
 			scheduleAutoClear(lastCtx);
 		} else if (payload.action === "error") {
 			state.phase = "error";
 			state.endedAt = now;
 			state.etaSec = undefined;
+			stopAnim();
 			mountWidget(lastCtx);
 			scheduleAutoClear(lastCtx);
 		} else {
 			state.phase = "running";
 			state.endedAt = undefined;
+			startTween(prevPct, computeExactPercent(state), now);
 			mountWidget(lastCtx);
 		}
 	});
 
-	pi.on("session_start", (_event, ctx) => {
-		lastCtx = ctx;
-	});
-
-	// Only auto-finish when the agent settles cleanly — NOT on Ctrl+C / Esc abort.
-	// On abort (`event.aborted === true`), mark interrupted at the current progress
-	// instead of falsely jumping to 100% ✓.
+	// On settle: if the run was aborted (Ctrl+C / Esc), mark the bar as interrupted
+	// rather than jumping to 100% done. Only auto-finish on clean, non-aborted settle.
 	pi.on("agent_settled", (event, ctx) => {
-		lastCtx = ctx;
 		if (!state || state.phase !== "running") return;
+		const now = Date.now();
 		if (event.aborted) {
+			stopAnim();
 			state.phase = "error";
-			state.endedAt = Date.now();
+			state.endedAt = now;
 			state.etaSec = undefined;
-			state.activity = state.activity ? `${state.activity} (interrupted)` : "Interrupted";
+			if (!state.activity.toLowerCase().includes("interrupt") && !state.activity.toLowerCase().includes("abort")) {
+				state.activity = `${state.activity} (interrupted)`;
+			}
 			requestRender?.();
 			scheduleAutoClear(ctx);
 			return;
 		}
+		const prevPct = currentVisualPercent(now);
 		state.phase = "done";
-		state.endedAt = Date.now();
+		state.endedAt = now;
+		state.etaSec = 0;
 		if (typeof state.total === "number" && state.total > 0) {
 			state.current = state.total;
 		}
-		state.etaSec = 0;
+		startTween(prevPct, 100, now);
 		requestRender?.();
 		scheduleAutoClear(ctx);
 	});

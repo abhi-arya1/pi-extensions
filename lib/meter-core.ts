@@ -3,6 +3,7 @@
  * Kept free of Pi runtime imports so it can be unit-tested directly with `node --test`.
  */
 
+import { formatTokensCompact as sharedFormatTokensCompact } from "./format.ts";
 import { formatDurationHuman, MS_PER_SECOND } from "./time.ts";
 
 export interface MeterUsageTotals {
@@ -131,11 +132,7 @@ export function aggregateSessionUsage(entries: readonly RawSessionEntry[]): Mete
 }
 
 export function formatTokensCompact(n: number): string {
-	if (!Number.isFinite(n) || n <= 0) return "0";
-	if (n < 1_000) return String(Math.round(n));
-	if (n < 10_000) return `${(n / 1_000).toFixed(1)}k`;
-	if (n < 1_000_000) return `${Math.round(n / 1_000)}k`;
-	return `${(n / 1_000_000).toFixed(2)}M`;
+	return sharedFormatTokensCompact(n, { compactThousands: true, millionDecimals: 2 });
 }
 
 export function formatElapsed(sec: number): string {

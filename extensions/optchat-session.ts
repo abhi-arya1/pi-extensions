@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, FileEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { formatTokensCompact as sharedFormatTokensCompact } from "../lib/format.ts";
 import {
   cloneProfileForFork,
   takeoverProfileLock,
@@ -300,11 +301,10 @@ function formatOptchatFooterStyled(s: OptchatStats, theme: Theme, narrow = false
 }
 
 function formatTokensCompact(count: number): string {
-  if (count < 1000) return String(count);
-  if (count < 10_000) return `${(count / 1000).toFixed(1)}k`;
-  if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
-  if (count < 10_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  return `${Math.round(count / 1_000_000)}M`;
+  return sharedFormatTokensCompact(count, {
+    compactThousands: true,
+    millionDecimals: count < 10_000_000 ? 1 : 0,
+  });
 }
 
 function formatPwdShort(cwd: string): string {

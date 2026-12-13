@@ -476,7 +476,7 @@ export default function (pi: ExtensionAPI) {
 						customType: CONTINUE_CUSTOM_TYPE,
 						display: true,
 						content:
-							"[Autonomy guard] Proceed autonomously without asking for permission to poll or take routine next steps. Use `automation_create` for external async state (CI/PRs/events/schedules) or `bash(background: true)` for long local commands. Only stop to ask the user (via `ask_questions`) when a genuine decision or approval is required.",
+							"[Autonomy guard] Proceed autonomously without asking for permission to poll or take routine next steps. Use `automation({ op: 'create', ... })` for external async state (CI/PRs/events/schedules) or `bash(background: true)` for long local commands. Only stop to ask the user (via `ask_questions`) when a genuine decision or approval is required.",
 						details: { reason: verdict.reason, attempt: autoContinueCount },
 					},
 				],

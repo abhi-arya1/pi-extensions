@@ -18,6 +18,7 @@ import {
 	type QueryActivePayload,
 	type WakeSignal,
 } from "../lib/autonomy-signals.ts";
+import { formatBytes as sharedFormatBytes, oneLine as sharedOneLine } from "../lib/format.ts";
 import { formatDurationSeconds } from "../lib/time.ts";
 
 /**
@@ -105,14 +106,11 @@ function formatDuration(ms: number): string {
 }
 
 function formatBytes(n: number): string {
-	if (n < 1024) return `${n}B`;
-	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
-	return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+	return sharedFormatBytes(n);
 }
 
 function singleLine(text: string, max = 72): string {
-	const clean = text.replace(/\s+/g, " ").trim();
-	return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+	return sharedOneLine(text, max);
 }
 
 function killGroup(pid: number, sig: NodeJS.Signals = "SIGTERM"): boolean {
@@ -625,11 +623,11 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "bash",
 		label: baseBash.label,
-		description: `${baseBash.description} Pass background=true to start a long-running command detached immediately; by default Pi automatically wakes you on exit (wakeOnExit=true). Inspect or control with cmd_zoom / cmd_wait / cmd_list / cmd_kill.`,
+		description: `${baseBash.description} Pass background=true to start a long-running command detached immediately; by default Pi automatically wakes you on exit (wakeOnExit=true). Inspect or control with cmd(action="list"|"zoom"|"wait"|"kill").`,
 		promptSnippet: baseBash.promptSnippet,
 		promptGuidelines: [
 			...(baseBash.promptGuidelines ?? []),
-			"For long-running commands you don't want to block on (builds, deploys, test suites), pass `background: true` to `bash`. By default `wakeOnExit` is `true`, so Pi will automatically wake you when the command exits — no need to poll or sleep. Set `wakeOnExit: false` for daemons/dev servers that run indefinitely. Use `cmd_wait` only when you have no parallel work and need the exit result before the next step in the same turn. Use `cmd_zoom`, `cmd_list`, or `cmd_kill` to inspect or stop jobs.",
+			"For long-running commands you don't want to block on (builds, deploys, test suites), pass `background: true` to `bash`. By default `wakeOnExit` is `true`, so Pi will automatically wake you when the command exits — no need to poll or sleep. Set `wakeOnExit: false` for daemons/dev servers that run indefinitely. Use `cmd({ action: 'wait', ids: [...] })` only when you have no parallel work and need the exit result before the next step in the same turn. Use `cmd` (`list` | `zoom` | `kill`) to inspect or stop jobs.",
 		],
 		parameters: BashParamsSchema,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -645,7 +643,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 					`Command: ${job.command}`,
 					`Log: ${job.logPath}`,
 					wakeNote,
-					`Use cmd_zoom(id="${job.id}") to inspect output, cmd_wait(ids=["${job.id}"]) to block until exit, or cmd_kill(id="${job.id}") to stop it.`,
+					`Use cmd(action="zoom", id="${job.id}") to inspect output, cmd(action="wait", ids=["${job.id}"]) to block until exit, or cmd(action="kill", id="${job.id}") to stop it.`,
 				].join("\n");
 				return {
 					content: [{ type: "text", text }],
@@ -677,7 +675,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 							`[Running in background as ${job.id} (pid ${job.pid}) after ${elapsed}]`,
 							`Command: ${job.command}`,
 							`Log: ${job.logPath} (${formatBytes(job.bytesWritten)} so far)`,
-							`Use cmd_zoom(id="${job.id}") to check status/output later, or cmd_kill(id="${job.id}") to stop it.`,
+							`Use cmd(action="zoom", id="${job.id}") to check status/output later, or cmd(action="kill", id="${job.id}") to stop it.`,
 						].join("\n");
 						const body =
 							preview.totalBytes > 0
@@ -705,278 +703,289 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		return { operations: createBackgroundableOps() };
 	});
 
-	// OptChat-style zoom tool for inspecting background commands
+	// Unified background command inspection & control tool (replaces cmd_zoom/wait/list/kill)
 	pi.registerTool({
-		name: "cmd_zoom",
-		label: "cmd_zoom",
+		name: "cmd",
+		label: "cmd",
 		description:
-			"Inspect a background bash command (status, exit code, elapsed time, and log output). Supports tailing the latest bytes, reading from a byte offset, or searching with grep — like OptChat zoom() for running commands.",
+			"Inspect and control background bash commands: action='list' lists all commands; action='zoom' reads/greps a command's log by id; action='wait' blocks until one or more ids exit (mode='any'|'all'); action='kill' sends SIGTERM (or SIGKILL with force=true) to a running id.",
 		parameters: Type.Object({
-			id: Type.String({ description: "Command ID, e.g. cmd-1" }),
+			action: Type.Union(
+				[
+					Type.Literal("list"),
+					Type.Literal("zoom"),
+					Type.Literal("wait"),
+					Type.Literal("kill"),
+				],
+				{
+					description: "Action: 'list', 'zoom', 'wait', or 'kill'.",
+				},
+			),
+			id: Type.Optional(Type.String({ description: "[zoom|kill] Command ID, e.g. cmd-1." })),
+			ids: Type.Optional(
+				Type.Array(Type.String({ description: "Command ID, e.g. cmd-1" }), {
+					minItems: 1,
+					description: "[wait] Background command IDs to wait on (also accepts single `id`).",
+				}),
+			),
 			tailBytes: Type.Optional(
 				Type.Number({
-					description: "Read the last N bytes of the log (default 16384, max 65536). Ignored if offset or grep is set.",
+					description: "[zoom|wait] Read the last N bytes of the log (default 16384 for zoom / 4096 for wait, max 65536).",
 				}),
 			),
 			offset: Type.Optional(
 				Type.Number({
-					description: "Start reading the log from this byte offset (for paging forward through output).",
+					description: "[zoom] Start reading the log from this byte offset (for paging forward).",
 				}),
 			),
 			limit: Type.Optional(
 				Type.Number({
-					description: "Max bytes to read (default 16384, max 65536).",
+					description: "[zoom] Max bytes to read (default 16384, max 65536).",
 				}),
 			),
 			grep: Type.Optional(
 				Type.String({
-					description: "Case-insensitive substring filter over the last 512KB of the log.",
+					description: "[zoom] Case-insensitive substring filter over the last 512KB of the log.",
 				}),
 			),
-		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			latestCtx = ctx;
-			const job = jobs.get(params.id);
-			if (!job) {
-				const known = allBgJobs().map((j) => j.id).join(", ") || "none";
-				return {
-					content: [{ type: "text", text: `Unknown command "${params.id}". Known commands: ${known}` }],
-					details: undefined,
-					isError: true,
-				};
-			}
-
-			const endTs = job.exitedAt ?? Date.now();
-			const elapsed = formatDuration(endTs - job.startedAt);
-			const stateStr =
-				job.status === "running"
-					? `running (${elapsed})`
-					: `exited (${job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`}, ${elapsed})`;
-
-			const slice = readLogSlice(job.logPath, {
-				tailBytes: params.tailBytes,
-				offset: params.offset,
-				limit: params.limit,
-				grep: params.grep,
-			});
-
-			const rangeInfo = `bytes ${slice.startByte}-${slice.endByte} of ${slice.totalBytes} (${formatBytes(slice.totalBytes)})`;
-			const nextHint =
-				slice.endByte < slice.totalBytes
-					? ` | more available at offset=${slice.endByte}`
-					: "";
-
-			const text = [
-				`${job.id} | pid ${job.pid} | ${stateStr}`,
-				`Command: ${job.command}`,
-				`Cwd: ${job.cwd}`,
-				`Log: ${job.logPath} [${rangeInfo}${nextHint}]`,
-				"",
-				slice.text,
-			].join("\n");
-
-			return {
-				content: [{ type: "text", text }],
-				details: {
-					id: job.id,
-					pid: job.pid,
-					status: job.status,
-					exitCode: job.exitCode,
-					signal: job.signal,
-					elapsed,
-					command: job.command,
-					logPath: job.logPath,
-					startByte: slice.startByte,
-					endByte: slice.endByte,
-					totalBytes: slice.totalBytes,
-					grep: params.grep,
-				},
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "cmd_wait",
-		label: "cmd_wait",
-		description:
-			"Block until one or more background commands exit (mode='any' or 'all'), or until timeoutSec elapses. Returns exit status and log tail for each command. Prefer wakeOnExit=true when you have other work; use cmd_wait when you need the exit result before the next step in the same turn.",
-		parameters: Type.Object({
-			ids: Type.Array(Type.String({ description: "Command ID, e.g. cmd-1" }), {
-				minItems: 1,
-				description: "Background command IDs to wait on.",
-			}),
 			mode: Type.Optional(
 				Type.Union([Type.Literal("any"), Type.Literal("all")], {
-					description: "Wait for 'all' commands (default) or the first ('any') to exit.",
+					description: "[wait] Wait for 'all' commands (default) or the first ('any') to exit.",
 				}),
 			),
 			timeoutSec: Type.Optional(
 				Type.Number({
-					description: `Max seconds to wait before returning current state (default ${DEFAULT_WAIT_TIMEOUT_SEC}, max ${MAX_WAIT_TIMEOUT_SEC}).`,
+					description: `[wait] Max seconds to wait (default ${DEFAULT_WAIT_TIMEOUT_SEC}, max ${MAX_WAIT_TIMEOUT_SEC}).`,
 				}),
 			),
-			tailBytes: Type.Optional(
-				Type.Number({
-					description: `Max tail bytes to include per command (default ${WAKE_TAIL_BYTES}, max ${MAX_READ_BYTES}).`,
-				}),
+			force: Type.Optional(
+				Type.Boolean({ description: "[kill] Send SIGKILL instead of SIGTERM." }),
 			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			latestCtx = ctx;
-			const mode = params.mode ?? "all";
-			const timeoutSec = Math.max(
-				1,
-				Math.min(params.timeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC, MAX_WAIT_TIMEOUT_SEC),
-			);
-			const tailBytes = Math.max(
-				256,
-				Math.min(params.tailBytes ?? WAKE_TAIL_BYTES, MAX_READ_BYTES),
-			);
 
-			const targetJobs: BgJob[] = [];
-			const missing: string[] = [];
-			for (const id of params.ids) {
-				const job = jobs.get(id);
-				if (job) targetJobs.push(job);
-				else missing.push(id);
-			}
-			if (missing.length > 0) {
-				const known = allBgJobs().map((j) => j.id).join(", ") || "none";
+			if (params.action === "list") {
+				const list = allBgJobs();
+				if (list.length === 0) {
+					return {
+						content: [{ type: "text", text: "No background commands." }],
+						details: { action: "list", total: 0, running: 0, exited: 0 },
+					};
+				}
+				const lines = list.map((j) => {
+					const dur = formatDuration((j.exitedAt ?? Date.now()) - j.startedAt);
+					const st =
+						j.status === "running"
+							? `running ${dur}`
+							: `exited(${j.signal ?? j.exitCode ?? 0}) ${dur}`;
+					return `${j.id} | pid ${j.pid} | ${st} | ${formatBytes(j.bytesWritten)} | ${singleLine(j.command, 60)} | ${j.logPath}`;
+				});
+				const running = list.filter((j) => j.status === "running").length;
 				return {
-					content: [
-						{
-							type: "text",
-							text: `Unknown command(s): ${missing.join(", ")}. Known commands: ${known}`,
-						},
-					],
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: { action: "list", total: list.length, running, exited: list.length - running },
+				};
+			}
+
+			if (params.action === "zoom") {
+				if (!params.id) {
+					return {
+						content: [{ type: "text", text: "action='zoom' requires `id` (e.g. 'cmd-1')." }],
+						details: undefined,
+						isError: true,
+					};
+				}
+				const job = jobs.get(params.id);
+				if (!job) {
+					const known = allBgJobs().map((j) => j.id).join(", ") || "none";
+					return {
+						content: [{ type: "text", text: `Unknown command "${params.id}". Known commands: ${known}` }],
+						details: undefined,
+						isError: true,
+					};
+				}
+
+				const endTs = job.exitedAt ?? Date.now();
+				const elapsed = formatDuration(endTs - job.startedAt);
+				const stateStr =
+					job.status === "running"
+						? `running (${elapsed})`
+						: `exited (${job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`}, ${elapsed})`;
+
+				const slice = readLogSlice(job.logPath, {
+					tailBytes: params.tailBytes,
+					offset: params.offset,
+					limit: params.limit,
+					grep: params.grep,
+				});
+
+				const rangeInfo = `bytes ${slice.startByte}-${slice.endByte} of ${slice.totalBytes} (${formatBytes(slice.totalBytes)})`;
+				const nextHint =
+					slice.endByte < slice.totalBytes
+						? ` | more available at offset=${slice.endByte}`
+						: "";
+
+				const text = [
+					`${job.id} | pid ${job.pid} | ${stateStr}`,
+					`Command: ${job.command}`,
+					`Cwd: ${job.cwd}`,
+					`Log: ${job.logPath} [${rangeInfo}${nextHint}]`,
+					"",
+					slice.text,
+				].join("\n");
+
+				return {
+					content: [{ type: "text", text }],
+					details: {
+						action: "zoom",
+						id: job.id,
+						pid: job.pid,
+						status: job.status,
+						exitCode: job.exitCode,
+						signal: job.signal,
+						elapsed,
+						command: job.command,
+						logPath: job.logPath,
+						startByte: slice.startByte,
+						endByte: slice.endByte,
+						totalBytes: slice.totalBytes,
+						grep: params.grep,
+					},
+				};
+			}
+
+			if (params.action === "wait") {
+				const ids = params.ids?.length ? params.ids : params.id ? [params.id] : [];
+				if (ids.length === 0) {
+					return {
+						content: [{ type: "text", text: "action='wait' requires `ids` (or `id`)." }],
+						details: undefined,
+						isError: true,
+					};
+				}
+				const mode = params.mode ?? "all";
+				const timeoutSec = Math.max(
+					1,
+					Math.min(params.timeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC, MAX_WAIT_TIMEOUT_SEC),
+				);
+				const tailBytes = Math.max(
+					256,
+					Math.min(params.tailBytes ?? WAKE_TAIL_BYTES, MAX_READ_BYTES),
+				);
+
+				const targetJobs: BgJob[] = [];
+				const missing: string[] = [];
+				for (const id of ids) {
+					const job = jobs.get(id);
+					if (job) targetJobs.push(job);
+					else missing.push(id);
+				}
+				if (missing.length > 0) {
+					const known = allBgJobs().map((j) => j.id).join(", ") || "none";
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Unknown command(s): ${missing.join(", ")}. Known commands: ${known}`,
+							},
+						],
+						details: undefined,
+						isError: true,
+					};
+				}
+
+				const isSatisfied = () =>
+					mode === "any"
+						? targetJobs.some((j) => j.status === "exited")
+						: targetJobs.every((j) => j.status === "exited");
+
+				let timedOut = false;
+				let aborted = false;
+
+				if (!isSatisfied()) {
+					await new Promise<void>((resolve) => {
+						const cleanups: Array<() => void> = [];
+						const finish = () => {
+							for (const fn of cleanups) fn();
+							resolve();
+						};
+
+						const check = () => {
+							if (isSatisfied()) finish();
+						};
+
+						for (const job of targetJobs) {
+							if (job.status === "running") {
+								job.exitListeners.add(check);
+								cleanups.push(() => job.exitListeners.delete(check));
+							}
+						}
+
+						const timer = setTimeout(() => {
+							timedOut = true;
+							finish();
+						}, timeoutSec * 1000);
+						cleanups.push(() => clearTimeout(timer));
+
+						if (signal) {
+							const onAbort = () => {
+								aborted = true;
+								finish();
+							};
+							if (signal.aborted) {
+								onAbort();
+								return;
+							}
+							signal.addEventListener("abort", onAbort, { once: true });
+							cleanups.push(() => signal.removeEventListener("abort", onAbort));
+						}
+					});
+				}
+
+				const header = aborted
+					? "[cmd wait aborted]"
+					: timedOut
+						? `[cmd wait timed out after ${timeoutSec}s — commands still running]`
+						: `[cmd wait satisfied (${mode})]`;
+
+				const sections = targetJobs.map((job) => {
+					const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
+					const st =
+						job.status === "running"
+							? `running (${dur})`
+							: `exited (${job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`}, ${dur})`;
+					const slice = readLogSlice(job.logPath, { tailBytes });
+					const tailBlock =
+						slice.totalBytes > 0 ? `\n--- Tail (${slice.endByte - slice.startByte}B / ${slice.totalBytes}B) ---\n${slice.text.trimEnd()}` : "";
+					return `${job.id} | pid ${job.pid} | ${st}\nCommand: ${job.command}\nLog: ${job.logPath}${tailBlock}`;
+				});
+
+				return {
+					content: [{ type: "text", text: `${header}\n\n${sections.join("\n\n")}` }],
+					details: {
+						action: "wait",
+						mode,
+						timedOut,
+						aborted,
+						jobs: targetJobs.map((j) => ({
+							id: j.id,
+							status: j.status,
+							exitCode: j.exitCode,
+							signal: j.signal,
+						})),
+					},
+				};
+			}
+
+			// action === "kill"
+			if (!params.id) {
+				return {
+					content: [{ type: "text", text: "action='kill' requires `id` (e.g. 'cmd-1')." }],
 					details: undefined,
 					isError: true,
 				};
 			}
-
-			const isSatisfied = () =>
-				mode === "any"
-					? targetJobs.some((j) => j.status === "exited")
-					: targetJobs.every((j) => j.status === "exited");
-
-			let timedOut = false;
-			let aborted = false;
-
-			if (!isSatisfied()) {
-				await new Promise<void>((resolve) => {
-					const cleanups: Array<() => void> = [];
-					const finish = () => {
-						for (const fn of cleanups) fn();
-						resolve();
-					};
-
-					const check = () => {
-						if (isSatisfied()) finish();
-					};
-
-					for (const job of targetJobs) {
-						if (job.status === "running") {
-							job.exitListeners.add(check);
-							cleanups.push(() => job.exitListeners.delete(check));
-						}
-					}
-
-					const timer = setTimeout(() => {
-						timedOut = true;
-						finish();
-					}, timeoutSec * 1000);
-					cleanups.push(() => clearTimeout(timer));
-
-					if (signal) {
-						const onAbort = () => {
-							aborted = true;
-							finish();
-						};
-						if (signal.aborted) {
-							onAbort();
-							return;
-						}
-						signal.addEventListener("abort", onAbort, { once: true });
-						cleanups.push(() => signal.removeEventListener("abort", onAbort));
-					}
-				});
-			}
-
-			const header = aborted
-				? "[cmd_wait aborted]"
-				: timedOut
-					? `[cmd_wait timed out after ${timeoutSec}s — commands still running]`
-					: `[cmd_wait satisfied (${mode})]`;
-
-			const sections = targetJobs.map((job) => {
-				const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
-				const st =
-					job.status === "running"
-						? `running (${dur})`
-						: `exited (${job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`}, ${dur})`;
-				const slice = readLogSlice(job.logPath, { tailBytes });
-				const tailBlock =
-					slice.totalBytes > 0 ? `\n--- Tail (${slice.endByte - slice.startByte}B / ${slice.totalBytes}B) ---\n${slice.text.trimEnd()}` : "";
-				return `${job.id} | pid ${job.pid} | ${st}\nCommand: ${job.command}\nLog: ${job.logPath}${tailBlock}`;
-			});
-
-			return {
-				content: [{ type: "text", text: `${header}\n\n${sections.join("\n\n")}` }],
-				details: {
-					mode,
-					timedOut,
-					aborted,
-					jobs: targetJobs.map((j) => ({
-						id: j.id,
-						status: j.status,
-						exitCode: j.exitCode,
-						signal: j.signal,
-					})),
-				},
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "cmd_list",
-		label: "cmd_list",
-		description: "List all background bash commands (running and exited) with their IDs, PIDs, status, runtime, and log sizes.",
-		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			latestCtx = ctx;
-			const list = allBgJobs();
-			if (list.length === 0) {
-				return {
-					content: [{ type: "text", text: "No background commands." }],
-					details: { total: 0, running: 0, exited: 0 },
-				};
-			}
-			const lines = list.map((j) => {
-				const dur = formatDuration((j.exitedAt ?? Date.now()) - j.startedAt);
-				const st =
-					j.status === "running"
-						? `running ${dur}`
-						: `exited(${j.signal ?? j.exitCode ?? 0}) ${dur}`;
-				return `${j.id} | pid ${j.pid} | ${st} | ${formatBytes(j.bytesWritten)} | ${singleLine(j.command, 60)} | ${j.logPath}`;
-			});
-			const running = list.filter((j) => j.status === "running").length;
-			return {
-				content: [{ type: "text", text: lines.join("\n") }],
-				details: { total: list.length, running, exited: list.length - running },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "cmd_kill",
-		label: "cmd_kill",
-		description: "Terminate a running background command (sends SIGTERM, or SIGKILL if force=true).",
-		parameters: Type.Object({
-			id: Type.String({ description: "Command ID, e.g. cmd-1" }),
-			force: Type.Optional(Type.Boolean({ description: "Send SIGKILL instead of SIGTERM" })),
-		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			latestCtx = ctx;
 			const job = jobs.get(params.id);
 			if (!job) {
 				return {
@@ -988,7 +997,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			if (job.status !== "running") {
 				return {
 					content: [{ type: "text", text: `${job.id} already exited (code ${job.exitCode ?? 0}).` }],
-					details: { id: job.id, pid: job.pid, alreadyExited: true, exitCode: job.exitCode },
+					details: { action: "kill", id: job.id, pid: job.pid, alreadyExited: true, exitCode: job.exitCode },
 				};
 			}
 			const sig: NodeJS.Signals = params.force ? "SIGKILL" : "SIGTERM";
@@ -1002,7 +1011,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 							: `Could not signal ${job.id} (pid ${job.pid}) — process may have already exited.`,
 					},
 				],
-				details: { id: job.id, pid: job.pid, signal: sig, ok },
+				details: { action: "kill", id: job.id, pid: job.pid, signal: sig, ok },
 			};
 		},
 	});

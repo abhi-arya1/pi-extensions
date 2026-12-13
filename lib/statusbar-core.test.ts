@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	buildBarTrack,
 	computePercent,
 	computeRemainingSec,
+	easeOutCubic,
 	formatDurationCompact,
+	PLAIN_PALETTE,
 	renderStatusbarLine,
+	sampleTween,
 	type StatusbarState,
 } from "./statusbar-core.ts";
 
@@ -44,7 +48,7 @@ test("renderStatusbarLine renders determinate, indeterminate, and done bars with
 		phase: "running",
 	};
 	const line = renderStatusbarLine(det, { width: 100, nowMs: startedAt + 30_000 });
-	assert.match(line, /^ 50% █{10}░{10} 5\/10 \[00:30<00:30\] · Deploy: Building container image$/);
+	assert.match(line, /^ 50% █{10}░{10} 5\/10 \[00:30\/~01:00\] · Deploy: Building container image$/);
 	assert.ok(line.length <= 100);
 
 	const indet: StatusbarState = {
@@ -54,7 +58,7 @@ test("renderStatusbarLine renders determinate, indeterminate, and done bars with
 		phase: "running",
 	};
 	const indetLine = renderStatusbarLine(indet, { width: 80, nowMs: startedAt + 12_000, frame: 3 });
-	assert.match(indetLine, /^[░█]+ \[00:12<\?\?:\?\?\] · Scanning logs$/);
+	assert.match(indetLine, /^[░█]+ \[00:12\] · Scanning logs$/);
 
 	const done: StatusbarState = {
 		activity: "Finished migration",
@@ -65,9 +69,27 @@ test("renderStatusbarLine renders determinate, indeterminate, and done bars with
 		phase: "done",
 	};
 	const doneLine = renderStatusbarLine(done, { width: 90, nowMs: startedAt + 100_000 });
-	assert.match(doneLine, /^100% █+ 10\/10 \[01:35<00:00\] ✓ Finished migration$/);
+	assert.match(doneLine, /^100% █+ 10\/10 \[01:35\] ✓ Finished migration$/);
 
 	// Narrow width clips cleanly without overflowing
 	const narrow = renderStatusbarLine(det, { width: 52, nowMs: startedAt + 30_000 });
 	assert.ok(narrow.length <= 52);
+});
+
+test("easeOutCubic and sampleTween animate smoothly from prev_state to new_state", () => {
+	assert.equal(easeOutCubic(0), 0);
+	assert.equal(easeOutCubic(1), 1);
+	assert.ok(easeOutCubic(0.5) > 0.5, "easeOutCubic should accelerate early");
+
+	const tween = { fromPct: 20, toPct: 60, startedAt: 1000, durationMs: 400 };
+	assert.deepEqual(sampleTween(tween, 1000), { percent: 20, done: false });
+	const mid = sampleTween(tween, 1200);
+	assert.equal(mid.done, false);
+	assert.ok(mid.percent > 45 && mid.percent < 60);
+	assert.deepEqual(sampleTween(tween, 1400), { percent: 60, done: true });
+
+	// Sub-cell track during tween uses fractional eighth-block glyphs and keeps exact width
+	const track = buildBarTrack(33.3, 10, "running", 0, PLAIN_PALETTE, true);
+	assert.equal(track.length, 10);
+	assert.match(track, /^█+[▏▎▍▌▋▊▉]?░+$/);
 });

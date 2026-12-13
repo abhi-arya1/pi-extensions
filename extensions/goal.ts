@@ -15,14 +15,14 @@
  *   Starts a persistent goal (saved in the session JSONL so `/reload` & `--session` resume preserve it)
  *   and kicks off execution.
  * - `/goal status | pause | resume | done [note] | clear | help`
- * - `goal_create`: lets the model kick off a persistent goal ONLY when the user explicitly asks.
- * - `goal_update`: lets the model mark `complete` / `blocked` / `paused`, set/update `verifyCmd`,
- *   or adjust time / cost / context / token budgets for the user.
+ * - `goal` tool (`action: "get" | "create" | "update"`): single unified entry point to inspect
+ *   the current goal, start a goal ONLY when the user explicitly requests it, set/update
+ *   `verifyCmd` or time/cost/context/token budgets, or transition status (`complete`/`blocked`/`paused`).
  * - `before_agent_start`: appends `<active_goal>` operating contract to the system prompt.
  * - `agent_before_settle`: while `status === "active"` and the turn completed cleanly
  *   (and did not just ask the user `ask_questions` and wasn't aborted), injects a
  *   Codex-style continuation prompt and returns `{ continue: true }` until the agent
- *   calls `goal_update({ status: "complete" | "blocked" | "paused" })` or exhausts a budget
+ *   calls `goal({ action: "update", status: "complete" | "blocked" | "paused" })` or exhausts a budget
  *   (which triggers one clean wrap-up turn, then pauses if still active).
  * - Escape / Ctrl+C (`agent_settled` with `aborted: true`): pauses the goal so the
  *   user is always in control; `/goal resume` continues cleanly.
@@ -58,81 +58,65 @@ import {
 const GOAL_CONTINUATION_TYPE = "goal-continuation";
 const GOAL_STATUS_KEY = "goal-mode";
 
-const GoalCreateParams = Type.Object({
-	objective: Type.String({
-		description:
-			"Explicit persistent objective requested by the user (max 4,000 chars). ONLY call when the user explicitly asks to start a goal — never infer or auto-start a goal on your own.",
-	}),
-	verifyCmd: Type.Optional(
-		Type.String({
-			description: "Optional shell command that must pass during completion audit.",
-		}),
-	),
-	timeBudget: Type.Optional(
-		Type.String({
-			description: "Optional soft wall-clock time budget (e.g. '30m', '1h30m', '90s').",
-		}),
-	),
-	costBudgetUsd: Type.Optional(
-		Type.Number({
-			minimum: 0.01,
-			description: "Optional soft USD cost budget for this goal (e.g. 5 or 2.5).",
-		}),
-	),
-	contextBudgetPct: Type.Optional(
-		Type.Number({
-			minimum: 1,
-			maximum: 100,
-			description: "Optional soft context window utilization budget in percent (1..100, e.g. 80).",
-		}),
-	),
-	tokenBudget: Type.Optional(
-		Type.Number({
-			minimum: 1000,
-			description: "Optional soft cumulative token budget (e.g. 500000).",
-		}),
-	),
-});
-
-const GoalUpdateParams = Type.Object({
-	status: Type.Optional(
-		Type.Union([
-			Type.Literal("complete"),
-			Type.Literal("blocked"),
-			Type.Literal("paused"),
-		], {
+const GoalParams = Type.Object({
+	action: Type.Union(
+		[
+			Type.Literal("get"),
+			Type.Literal("create"),
+			Type.Literal("update"),
+		],
+		{
 			description:
-				"Optional lifecycle transition: 'complete' (only after verifying all requirements against current evidence), 'blocked' (only after 3 consecutive goal turns on the same genuine blocker), or 'paused' (only if the user explicitly asked to pause). Omit when only updating verifyCmd or budgets.",
+				"get: inspect current goal, verifyCmd, and live budgets; create: kick off a persistent /goal ONLY when the user explicitly asks (never infer); update: set/clear verifyCmd, adjust budgets, or transition status ('complete' | 'blocked' | 'paused').",
+		},
+	),
+	objective: Type.Optional(
+		Type.String({
+			description:
+				"[create] Explicit persistent objective requested by the user (max 4,000 chars). Never infer or auto-start a goal unprompted.",
 		}),
+	),
+	status: Type.Optional(
+		Type.Union(
+			[
+				Type.Literal("complete"),
+				Type.Literal("blocked"),
+				Type.Literal("paused"),
+			],
+			{
+				description:
+					"[update] Optional lifecycle transition: 'complete' (only after full verification), 'blocked' (only after 3 consecutive goal turns on the same genuine blocker), or 'paused' (only if explicitly requested). Omit when only updating verifyCmd or budgets.",
+			},
+		),
 	),
 	summary: Type.Optional(
 		Type.String({
-			description: "Concise summary of verified completion evidence or current state.",
+			description: "[update] Concise summary of verified completion evidence or current state.",
 		}),
 	),
 	blocker: Type.Optional(
 		Type.String({
 			description:
-				"Required when status='blocked' (or to record a blocker turn). Exact description of the blocker.",
+				"[update] Required when status='blocked' (or to record a blocker turn). Exact description of the blocker.",
 		}),
 	),
 	verifyCmd: Type.Optional(
 		Type.String({
 			description:
-				"Set or update the shell verification command for this goal (pass empty string '' to clear).",
+				"[create|update] Shell verification command that must pass during completion audit (pass '' in update to clear).",
 		}),
 	),
 	timeBudget: Type.Optional(
 		Type.String({
 			description:
-				"Set or adjust the soft wall-clock time budget (e.g. '45m', '2h', or '' / 'none' to clear).",
+				"[create|update] Soft wall-clock time budget (e.g. '30m', '1h30m', '90s'; pass '' or 'none' in update to clear).",
 		}),
 	),
 	costBudgetUsd: Type.Optional(
 		Type.Number({
 			minimum: 0,
 			description:
-				"Set or adjust the soft USD cost budget (pass 0 to clear).",
+				"[create|update] Soft USD cost budget (e.g. 5 or 2.5; pass 0 in update to clear).",
 		}),
 	),
 	contextBudgetPct: Type.Optional(
@@ -140,14 +124,14 @@ const GoalUpdateParams = Type.Object({
 			minimum: 0,
 			maximum: 100,
 			description:
-				"Set or adjust the soft context window percentage budget (1..100, pass 0 to clear).",
+				"[create|update] Soft context window utilization budget in percent (1..100; pass 0 in update to clear).",
 		}),
 	),
 	tokenBudget: Type.Optional(
 		Type.Number({
 			minimum: 0,
 			description:
-				"Set or adjust the soft cumulative token budget (pass 0 to clear).",
+				"[create|update] Soft cumulative token budget (e.g. 500000; pass 0 in update to clear).",
 		}),
 	),
 });
@@ -390,139 +374,131 @@ export default function goalExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	// ── Agent tools: goal_get, goal_create, goal_update ────────────────────────
+	// ── Single unified agent tool: goal({ action: "get" | "create" | "update", ... }) ──
 
 	pi.registerTool({
-		name: "goal_get",
-		label: "Goal Status",
+		name: "goal",
+		label: "Goal",
 		description:
-			"Inspect the current persistent /goal objective, status, verification command, and live time/cost/context/token budgets.",
-		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			if (!goal) {
-				return {
-					content: [{ type: "text", text: "No active or saved goal in this session." }],
-					details: { goal: null },
-				};
-			}
-			const metrics = getLiveMetrics(ctx);
-			const usage = formatGoalUsageSummary(goal, metrics);
-			const budgetEval = evaluateGoalBudgets(goal, metrics);
-			const lines = [
-				`Goal (${goal.status}) · id=${goal.id}`,
-				`Objective: ${goal.objective}`,
-				`Usage: ${usage}`,
-			];
-			if (goal.verifyCmd) lines.push(`Verify command: ${goal.verifyCmd}`);
-			if (budgetEval.anyExceeded) {
-				lines.push(`Budgets exceeded: ${budgetEval.exceededReasons.join(", ")}`);
-			}
-			if (goal.consecutiveBlockerTurns > 0 && goal.lastBlocker) {
-				lines.push(
-					`Blocker streak: ${goal.consecutiveBlockerTurns}/${BLOCKED_MIN_CONSECUTIVE_TURNS} (${goal.lastBlocker})`,
-				);
-			}
-			if (goal.summary) lines.push(`Summary: ${goal.summary}`);
-			return {
-				content: [{ type: "text", text: lines.join("\n") }],
-				details: { goal, budgetEval },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "goal_create",
-		label: "Goal Create",
-		description:
-			"Kick off a persistent /goal ONLY when the user explicitly requests starting a goal (never infer or auto-start a goal unprompted). Fails if an unfinished goal already exists.",
-		parameters: GoalCreateParams,
+			"Manage the persistent /goal loop: action='get' inspects current objective, verifyCmd, and live time/cost/context/token budgets; action='create' starts a persistent /goal ONLY when the user explicitly requests one (never infer); action='update' sets/clears verifyCmd, adjusts budgets, or transitions status ('complete' after full verification, 'blocked' after 3 consecutive turns on the same blocker, or 'paused' if explicitly requested).",
+		parameters: GoalParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			if (goal && (goal.status === "active" || goal.status === "paused")) {
+			if (params.action === "get") {
+				if (!goal) {
+					return {
+						content: [{ type: "text", text: "No active or saved goal in this session." }],
+						details: { goal: null },
+					};
+				}
+				const metrics = getLiveMetrics(ctx);
+				const usage = formatGoalUsageSummary(goal, metrics);
+				const budgetEval = evaluateGoalBudgets(goal, metrics);
+				const lines = [
+					`Goal (${goal.status}) · id=${goal.id}`,
+					`Objective: ${goal.objective}`,
+					`Usage: ${usage}`,
+				];
+				if (goal.verifyCmd) lines.push(`Verify command: ${goal.verifyCmd}`);
+				if (budgetEval.anyExceeded) {
+					lines.push(`Budgets exceeded: ${budgetEval.exceededReasons.join(", ")}`);
+				}
+				if (goal.consecutiveBlockerTurns > 0 && goal.lastBlocker) {
+					lines.push(
+						`Blocker streak: ${goal.consecutiveBlockerTurns}/${BLOCKED_MIN_CONSECUTIVE_TURNS} (${goal.lastBlocker})`,
+					);
+				}
+				if (goal.summary) lines.push(`Summary: ${goal.summary}`);
 				return {
-					content: [
-						{
-							type: "text",
-							text: `An unfinished goal already exists (status=${goal.status}): "${goal.objective}". Complete or clear it first.`,
-						},
-					],
-					isError: true,
-					details: { goal },
-				};
-			}
-			const objective = params.objective.trim();
-			if (!objective) {
-				return {
-					content: [{ type: "text", text: "Objective cannot be empty." }],
-					isError: true,
-					details: {},
-				};
-			}
-			if (objective.length > MAX_OBJECTIVE_CHARS) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Objective is ${objective.length} chars (max ${MAX_OBJECTIVE_CHARS}). Put detailed specs in a file and reference it in the objective.`,
-						},
-					],
-					isError: true,
-					details: {},
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: { goal, budgetEval },
 				};
 			}
 
-			let timeBudgetMs: number | undefined;
-			if (params.timeBudget) {
-				timeBudgetMs = parseDurationMs(params.timeBudget);
-				if (timeBudgetMs === undefined) {
+			if (params.action === "create") {
+				if (goal && (goal.status === "active" || goal.status === "paused")) {
 					return {
 						content: [
 							{
 								type: "text",
-								text: `Invalid timeBudget "${params.timeBudget}". Use formats like '30m', '1h30m', or '90s'.`,
+								text: `An unfinished goal already exists (status=${goal.status}): "${goal.objective}". Complete or clear it first.`,
+							},
+						],
+						isError: true,
+						details: { goal },
+					};
+				}
+				const objective = (params.objective ?? "").trim();
+				if (!objective) {
+					return {
+						content: [{ type: "text", text: "Objective is required for action='create'." }],
+						isError: true,
+						details: {},
+					};
+				}
+				if (objective.length > MAX_OBJECTIVE_CHARS) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Objective is ${objective.length} chars (max ${MAX_OBJECTIVE_CHARS}). Put detailed specs in a file and reference it in the objective.`,
 							},
 						],
 						isError: true,
 						details: {},
 					};
 				}
+
+				let timeBudgetMs: number | undefined;
+				if (params.timeBudget) {
+					timeBudgetMs = parseDurationMs(params.timeBudget);
+					if (timeBudgetMs === undefined) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Invalid timeBudget "${params.timeBudget}". Use formats like '30m', '1h30m', or '90s'.`,
+								},
+							],
+							isError: true,
+							details: {},
+						};
+					}
+				}
+
+				const created = createGoalState({
+					id: crypto.randomUUID().slice(0, 8),
+					objective,
+					verifyCmd: params.verifyCmd,
+					timeBudgetMs,
+					costBudgetUsd:
+						params.costBudgetUsd && params.costBudgetUsd > 0 ? params.costBudgetUsd : undefined,
+					contextBudgetPct:
+						params.contextBudgetPct && params.contextBudgetPct > 0
+							? params.contextBudgetPct
+							: undefined,
+					tokenBudget:
+						params.tokenBudget && params.tokenBudget >= 1000 ? params.tokenBudget : undefined,
+				});
+				persistGoal(created);
+				syncStatus(ctx);
+				emitStatusbar({
+					action: "start",
+					label: "Goal",
+					activity: objective.slice(0, 80),
+				});
+				const usage = formatGoalUsageSummary(created, getLiveMetrics(ctx));
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Goal started (${created.id}): ${created.objective}\n${usage}${created.verifyCmd ? `\nVerify: ${created.verifyCmd}` : ""}`,
+						},
+					],
+					details: { goal: created },
+				};
 			}
 
-			const created = createGoalState({
-				id: crypto.randomUUID().slice(0, 8),
-				objective,
-				verifyCmd: params.verifyCmd,
-				timeBudgetMs,
-				costBudgetUsd: params.costBudgetUsd,
-				contextBudgetPct: params.contextBudgetPct,
-				tokenBudget: params.tokenBudget,
-			});
-			persistGoal(created);
-			syncStatus(ctx);
-			emitStatusbar({
-				action: "start",
-				label: "Goal",
-				activity: objective.slice(0, 80),
-			});
-			const usage = formatGoalUsageSummary(created, getLiveMetrics(ctx));
-			return {
-				content: [
-					{
-						type: "text",
-						text: `Goal started (${created.id}): ${created.objective}\n${usage}${created.verifyCmd ? `\nVerify: ${created.verifyCmd}` : ""}`,
-					},
-				],
-				details: { goal: created },
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "goal_update",
-		label: "Goal Update",
-		description:
-			"Update the active goal: set/clear verifyCmd, adjust time/cost/context/token budgets for the user, or transition status ('complete' after full verification, 'blocked' after 3 consecutive turns on the same blocker, or 'paused' if explicitly requested).",
-		parameters: GoalUpdateParams,
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// action === "update"
 			if (!goal) {
 				return {
 					content: [{ type: "text", text: "No active goal to update." }],
@@ -607,7 +583,6 @@ export default function goalExtension(pi: ExtensionAPI) {
 				updates.push("summary updated");
 			}
 
-			// If no status transition requested, save config updates and return
 			if (!params.status) {
 				if (updates.length === 0) {
 					return {
@@ -876,7 +851,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 				"",
 				objective,
 				"",
-				"If anything critical is genuinely ambiguous or missing (requirements, target environment, irreversible choices), use `ask_questions` once upfront to clarify before diving in. Otherwise start executing immediately, keep `statusbar` updated as you progress, verify the final result thoroughly before calling `goal_update({ status: \"complete\" })`, and use Hark intelligently if/when a completion or blocker is worth notifying the user about.",
+				"If anything critical is genuinely ambiguous or missing (requirements, target environment, irreversible choices), use `ask_questions` once upfront to clarify before diving in. Otherwise start executing immediately, keep `statusbar` updated as you progress, verify the final result thoroughly before calling `goal({ action: \"update\", status: \"complete\" })`, and use Hark intelligently if/when a completion or blocker is worth notifying the user about.",
 			].join("\n");
 
 			pi.sendUserMessage(kickOff);
