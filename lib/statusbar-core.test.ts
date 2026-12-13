@@ -54,7 +54,7 @@ test("renderStatusbarLine renders determinate, indeterminate, and done bars with
 		phase: "running",
 	};
 	const indetLine = renderStatusbarLine(indet, { width: 80, nowMs: startedAt + 12_000, frame: 3 });
-	assert.match(indetLine, /^ ··· [░█]+ \[00:12<\?\?:\?\?\] · Scanning logs$/);
+	assert.match(indetLine, /^[░█]+ \[00:12<\?\?:\?\?\] · Scanning logs$/);
 
 	const done: StatusbarState = {
 		activity: "Finished migration",

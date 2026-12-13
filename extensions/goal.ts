@@ -11,15 +11,19 @@
  *   decides intelligently when a completion/blocker/milestone warrants a Hark ping)
  *
  * Lifecycle:
- * - `/goal [--verify "<cmd>"] [--max-turns N] [--budget 500k] <objective>`
+ * - `/goal [--verify "<cmd>"] [--time 30m] [--cost $5] [--context 80%] [--tokens 500k] [--budget <val>] <objective>`
  *   Starts a persistent goal (saved in the session JSONL so `/reload` & `--session` resume preserve it)
  *   and kicks off execution.
  * - `/goal status | pause | resume | done [note] | clear | help`
+ * - `goal_create`: lets the model kick off a persistent goal ONLY when the user explicitly asks.
+ * - `goal_update`: lets the model mark `complete` / `blocked` / `paused`, set/update `verifyCmd`,
+ *   or adjust time / cost / context / token budgets for the user.
  * - `before_agent_start`: appends `<active_goal>` operating contract to the system prompt.
  * - `agent_before_settle`: while `status === "active"` and the turn completed cleanly
  *   (and did not just ask the user `ask_questions` and wasn't aborted), injects a
  *   Codex-style continuation prompt and returns `{ continue: true }` until the agent
- *   calls `goal_update({ status: "complete" | "blocked" | "paused" })` or hits `--max-turns`.
+ *   calls `goal_update({ status: "complete" | "blocked" | "paused" })` or exhausts a budget
+ *   (which triggers one clean wrap-up turn, then pauses if still active).
  * - Escape / Ctrl+C (`agent_settled` with `aborted: true`): pauses the goal so the
  *   user is always in control; `/goal resume` continues cleanly.
  */
@@ -33,12 +37,20 @@ import {
 	buildGoalContinuationPrompt,
 	buildGoalSystemAddendum,
 	createGoalState,
+	evaluateGoalBudgets,
+	formatCostUsd,
 	formatGoalBadge,
 	formatGoalDuration,
+	formatGoalUsageSummary,
 	formatTokensCompact,
 	GOAL_ENTRY_TYPE,
+	type GoalRuntimeMetrics,
 	type GoalState,
 	MAX_OBJECTIVE_CHARS,
+	parseCompactTokenCount,
+	parseContextPct,
+	parseCostUsd,
+	parseDurationMs,
 	parseGoalCommand,
 	validateGoalTransition,
 } from "../lib/goal-core.ts";
@@ -46,12 +58,53 @@ import {
 const GOAL_CONTINUATION_TYPE = "goal-continuation";
 const GOAL_STATUS_KEY = "goal-mode";
 
+const GoalCreateParams = Type.Object({
+	objective: Type.String({
+		description:
+			"Explicit persistent objective requested by the user (max 4,000 chars). ONLY call when the user explicitly asks to start a goal — never infer or auto-start a goal on your own.",
+	}),
+	verifyCmd: Type.Optional(
+		Type.String({
+			description: "Optional shell command that must pass during completion audit.",
+		}),
+	),
+	timeBudget: Type.Optional(
+		Type.String({
+			description: "Optional soft wall-clock time budget (e.g. '30m', '1h30m', '90s').",
+		}),
+	),
+	costBudgetUsd: Type.Optional(
+		Type.Number({
+			minimum: 0.01,
+			description: "Optional soft USD cost budget for this goal (e.g. 5 or 2.5).",
+		}),
+	),
+	contextBudgetPct: Type.Optional(
+		Type.Number({
+			minimum: 1,
+			maximum: 100,
+			description: "Optional soft context window utilization budget in percent (1..100, e.g. 80).",
+		}),
+	),
+	tokenBudget: Type.Optional(
+		Type.Number({
+			minimum: 1000,
+			description: "Optional soft cumulative token budget (e.g. 500000).",
+		}),
+	),
+});
+
 const GoalUpdateParams = Type.Object({
-	status: Type.Union([
-		Type.Literal("complete"),
-		Type.Literal("blocked"),
-		Type.Literal("paused"),
-	]),
+	status: Type.Optional(
+		Type.Union([
+			Type.Literal("complete"),
+			Type.Literal("blocked"),
+			Type.Literal("paused"),
+		], {
+			description:
+				"Optional lifecycle transition: 'complete' (only after verifying all requirements against current evidence), 'blocked' (only after 3 consecutive goal turns on the same genuine blocker), or 'paused' (only if the user explicitly asked to pause). Omit when only updating verifyCmd or budgets.",
+		}),
+	),
 	summary: Type.Optional(
 		Type.String({
 			description: "Concise summary of verified completion evidence or current state.",
@@ -63,28 +116,38 @@ const GoalUpdateParams = Type.Object({
 				"Required when status='blocked' (or to record a blocker turn). Exact description of the blocker.",
 		}),
 	),
-});
-
-const GoalCreateParams = Type.Object({
-	objective: Type.String({
-		description:
-			"Explicit persistent objective requested by the user (max 4,000 chars). Only call when the user explicitly asks to start a goal.",
-	}),
 	verifyCmd: Type.Optional(
 		Type.String({
-			description: "Optional shell command that must pass during completion audit.",
+			description:
+				"Set or update the shell verification command for this goal (pass empty string '' to clear).",
 		}),
 	),
-	maxTurns: Type.Optional(
+	timeBudget: Type.Optional(
+		Type.String({
+			description:
+				"Set or adjust the soft wall-clock time budget (e.g. '45m', '2h', or '' / 'none' to clear).",
+		}),
+	),
+	costBudgetUsd: Type.Optional(
 		Type.Number({
-			minimum: 1,
-			description: "Optional maximum number of automatic continuation turns.",
+			minimum: 0,
+			description:
+				"Set or adjust the soft USD cost budget (pass 0 to clear).",
+		}),
+	),
+	contextBudgetPct: Type.Optional(
+		Type.Number({
+			minimum: 0,
+			maximum: 100,
+			description:
+				"Set or adjust the soft context window percentage budget (1..100, pass 0 to clear).",
 		}),
 	),
 	tokenBudget: Type.Optional(
 		Type.Number({
-			minimum: 1000,
-			description: "Optional soft token budget (only set when the user explicitly requests one).",
+			minimum: 0,
+			description:
+				"Set or adjust the soft cumulative token budget (pass 0 to clear).",
 		}),
 	),
 });
@@ -101,8 +164,19 @@ function loadLatestGoalFromSession(ctx: ExtensionContext): GoalState | undefined
 			if (e?.type === "custom" && e.customType === GOAL_ENTRY_TYPE) {
 				if (e.data === null || e.data === undefined) return undefined;
 				const d = e.data as Partial<GoalState>;
-				if (typeof d.id === "string" && typeof d.objective === "string" && typeof d.status === "string") {
-					return d as GoalState;
+				if (
+					typeof d.id === "string" &&
+					typeof d.objective === "string" &&
+					typeof d.status === "string"
+				) {
+					return {
+						...d,
+						turnsUsed: typeof d.turnsUsed === "number" ? d.turnsUsed : 0,
+						consecutiveBlockerTurns:
+							typeof d.consecutiveBlockerTurns === "number" ? d.consecutiveBlockerTurns : 0,
+						tokensUsed: typeof d.tokensUsed === "number" ? d.tokensUsed : 0,
+						costUsedUsd: typeof d.costUsedUsd === "number" ? d.costUsedUsd : 0,
+					} as GoalState;
 				}
 			}
 		}
@@ -112,11 +186,22 @@ function loadLatestGoalFromSession(ctx: ExtensionContext): GoalState | undefined
 	return undefined;
 }
 
+function getLiveMetrics(ctx: ExtensionContext | undefined, nowMs = Date.now()): GoalRuntimeMetrics {
+	let contextPct: number | null = null;
+	try {
+		const cu = ctx?.getContextUsage?.();
+		if (cu && typeof cu.percent === "number" && Number.isFinite(cu.percent)) {
+			contextPct = cu.percent;
+		}
+	} catch {
+		// ignore if context usage unavailable
+	}
+	return { nowMs, contextPct };
+}
+
 export default function goalExtension(pi: ExtensionAPI) {
 	let goal: GoalState | undefined;
 	let calledAskQuestionsThisRun = false;
-	let calledGoalUpdateThisRun = false;
-	let lastRunTokens = 0;
 
 	const persistGoal = (next: GoalState | undefined): void => {
 		goal = next;
@@ -134,7 +219,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 			return;
 		}
 		const theme = ctx.ui.theme;
-		const badge = formatGoalBadge(goal, 34);
+		const badge = formatGoalBadge(goal, 34, getLiveMetrics(ctx));
 		const color =
 			goal.status === "active"
 				? "accent"
@@ -156,10 +241,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 
 	// Compact custom message renderer for injected continuation turns
 	pi.registerMessageRenderer(GOAL_CONTINUATION_TYPE, (message, _options, theme) => {
-		const details = message.details as { turn?: number; maxTurns?: number } | undefined;
-		const label = details?.turn
-			? `goal continuation · turn ${details.turn}${details.maxTurns ? `/${details.maxTurns}` : ""}`
-			: "goal continuation";
+		const details = message.details as { turn?: number; wrapUp?: boolean } | undefined;
+		const label = details?.wrapUp
+			? `goal wrap-up · budget reached`
+			: details?.turn
+				? `goal continuation · #${details.turn}`
+				: "goal continuation";
 		return new Text(theme.fg("dim", `  ◎ ${label}`), 0, 0);
 	});
 
@@ -176,35 +263,52 @@ export default function goalExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_start", () => {
 		calledAskQuestionsThisRun = false;
-		calledGoalUpdateThisRun = false;
 	});
 
 	pi.on("tool_call", (event) => {
 		if (event.toolName === "ask_questions") {
 			calledAskQuestionsThisRun = true;
 		}
-		if (event.toolName === "goal_update") {
-			calledGoalUpdateThisRun = true;
-		}
 	});
 
-	pi.on("turn_end", (event) => {
+	pi.on("turn_end", (event, ctx) => {
 		if (!goal || goal.status !== "active") return;
-		const usage = (event.message as { usage?: { totalTokens?: number; input?: number; output?: number } } | undefined)?.usage;
-		const delta =
+		const usage = (
+			event.message as
+				| {
+						usage?: {
+							totalTokens?: number;
+							input?: number;
+							output?: number;
+							cost?: { total?: number };
+						};
+				  }
+				| undefined
+		)?.usage;
+		const tokenDelta =
 			typeof usage?.totalTokens === "number"
 				? usage.totalTokens
 				: (usage?.input ?? 0) + (usage?.output ?? 0);
-		if (delta > 0) {
-			lastRunTokens += delta;
-			goal.tokensUsed += delta;
+		const costDelta = Number(usage?.cost?.total ?? 0);
+
+		let changed = false;
+		if (tokenDelta > 0) {
+			goal.tokensUsed = (goal.tokensUsed ?? 0) + tokenDelta;
+			changed = true;
+		}
+		if (Number.isFinite(costDelta) && costDelta > 0) {
+			goal.costUsedUsd = (goal.costUsedUsd ?? 0) + costDelta;
+			changed = true;
+		}
+		if (changed) {
 			goal.updatedAt = Date.now();
+			syncStatus(ctx);
 		}
 	});
 
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", (event, ctx) => {
 		if (!goal || goal.status !== "active") return;
-		const addendum = buildGoalSystemAddendum(goal, Date.now());
+		const addendum = buildGoalSystemAddendum(goal, getLiveMetrics(ctx));
 		return {
 			systemPrompt: `${event.systemPrompt}\n\n${addendum}`,
 		};
@@ -220,8 +324,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 		// If the user already queued steering/follow-up input, let that run first.
 		if (ctx.hasPendingMessages()) return;
 
-		// Check max-turns cap
-		if (typeof goal.maxTurns === "number" && goal.maxTurns > 0 && goal.turnsUsed >= goal.maxTurns) {
+		const metrics = getLiveMetrics(ctx);
+		const budgetEval = evaluateGoalBudgets(goal, metrics);
+
+		// If a budget was already exceeded and we already gave the agent its wrap-up turn,
+		// pause the goal cleanly so it doesn't loop forever past budget.
+		if (budgetEval.anyExceeded && goal.budgetWrapUpSent) {
 			goal.status = "paused";
 			goal.updatedAt = Date.now();
 			persistGoal(goal);
@@ -229,24 +337,27 @@ export default function goalExtension(pi: ExtensionAPI) {
 			emitStatusbar({
 				action: "error",
 				label: "Goal",
-				activity: `Paused at max turns (${goal.turnsUsed}/${goal.maxTurns}) — run /goal resume to continue`,
+				activity: `Paused at budget (${budgetEval.exceededReasons.join(", ")}) — /goal resume to continue`,
 			});
 			if (ctx.hasUI) {
 				ctx.ui.notify(
-					`Goal reached max turns (${goal.turnsUsed}/${goal.maxTurns}) and paused. Run /goal resume to continue.`,
+					`Goal reached budget (${budgetEval.exceededReasons.join(", ")}) and paused after wrap-up. Adjust budget or run /goal resume to continue.`,
 					"warning",
 				);
 			}
 			return;
 		}
 
-		// Advance continuation turn
+		// Advance continuation turn (if budget exceeded for the first time, mark wrap-up sent)
 		goal.turnsUsed += 1;
+		if (budgetEval.anyExceeded) {
+			goal.budgetWrapUpSent = true;
+		}
 		goal.updatedAt = Date.now();
 		persistGoal(goal);
 		syncStatus(ctx);
 
-		const prompt = buildGoalContinuationPrompt(goal, Date.now());
+		const prompt = buildGoalContinuationPrompt(goal, metrics);
 		pi.sendMessage({
 			customType: GOAL_CONTINUATION_TYPE,
 			content: prompt,
@@ -254,7 +365,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 			details: {
 				goalId: goal.id,
 				turn: goal.turnsUsed,
-				maxTurns: goal.maxTurns,
+				wrapUp: budgetEval.anyExceeded,
 			},
 		});
 
@@ -285,23 +396,27 @@ export default function goalExtension(pi: ExtensionAPI) {
 		name: "goal_get",
 		label: "Goal Status",
 		description:
-			"Inspect the current persistent /goal objective, status, turn count, elapsed time, verification command, and token usage.",
+			"Inspect the current persistent /goal objective, status, verification command, and live time/cost/context/token budgets.",
 		parameters: Type.Object({}),
-		async execute() {
+		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			if (!goal) {
 				return {
 					content: [{ type: "text", text: "No active or saved goal in this session." }],
 					details: { goal: null },
 				};
 			}
-			const elapsed = formatGoalDuration((goal.endedAt ?? Date.now()) - goal.createdAt);
+			const metrics = getLiveMetrics(ctx);
+			const usage = formatGoalUsageSummary(goal, metrics);
+			const budgetEval = evaluateGoalBudgets(goal, metrics);
 			const lines = [
 				`Goal (${goal.status}) · id=${goal.id}`,
 				`Objective: ${goal.objective}`,
-				`Elapsed: ${elapsed} · Continuation turns: ${goal.turnsUsed}${goal.maxTurns ? `/${goal.maxTurns}` : ""}`,
-				`Tokens used: ${formatTokensCompact(goal.tokensUsed)}${goal.tokenBudget ? ` / ${formatTokensCompact(goal.tokenBudget)}` : ""}`,
+				`Usage: ${usage}`,
 			];
 			if (goal.verifyCmd) lines.push(`Verify command: ${goal.verifyCmd}`);
+			if (budgetEval.anyExceeded) {
+				lines.push(`Budgets exceeded: ${budgetEval.exceededReasons.join(", ")}`);
+			}
 			if (goal.consecutiveBlockerTurns > 0 && goal.lastBlocker) {
 				lines.push(
 					`Blocker streak: ${goal.consecutiveBlockerTurns}/${BLOCKED_MIN_CONSECUTIVE_TURNS} (${goal.lastBlocker})`,
@@ -310,7 +425,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 			if (goal.summary) lines.push(`Summary: ${goal.summary}`);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
-				details: { goal },
+				details: { goal, budgetEval },
 			};
 		},
 	});
@@ -319,7 +434,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 		name: "goal_create",
 		label: "Goal Create",
 		description:
-			"Create a persistent goal ONLY when the user explicitly requests one. Fails if an unfinished goal already exists.",
+			"Kick off a persistent /goal ONLY when the user explicitly requests starting a goal (never infer or auto-start a goal unprompted). Fails if an unfinished goal already exists.",
 		parameters: GoalCreateParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (goal && (goal.status === "active" || goal.status === "paused")) {
@@ -354,11 +469,31 @@ export default function goalExtension(pi: ExtensionAPI) {
 					details: {},
 				};
 			}
+
+			let timeBudgetMs: number | undefined;
+			if (params.timeBudget) {
+				timeBudgetMs = parseDurationMs(params.timeBudget);
+				if (timeBudgetMs === undefined) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Invalid timeBudget "${params.timeBudget}". Use formats like '30m', '1h30m', or '90s'.`,
+							},
+						],
+						isError: true,
+						details: {},
+					};
+				}
+			}
+
 			const created = createGoalState({
 				id: crypto.randomUUID().slice(0, 8),
 				objective,
 				verifyCmd: params.verifyCmd,
-				maxTurns: params.maxTurns,
+				timeBudgetMs,
+				costBudgetUsd: params.costBudgetUsd,
+				contextBudgetPct: params.contextBudgetPct,
 				tokenBudget: params.tokenBudget,
 			});
 			persistGoal(created);
@@ -368,11 +503,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 				label: "Goal",
 				activity: objective.slice(0, 80),
 			});
+			const usage = formatGoalUsageSummary(created, getLiveMetrics(ctx));
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Goal started (${created.id}): ${created.objective}`,
+						text: `Goal started (${created.id}): ${created.objective}\n${usage}${created.verifyCmd ? `\nVerify: ${created.verifyCmd}` : ""}`,
 					},
 				],
 				details: { goal: created },
@@ -384,7 +520,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 		name: "goal_update",
 		label: "Goal Update",
 		description:
-			"Update the active goal's lifecycle status: 'complete' (only after verifying all requirements against current evidence), 'blocked' (only after 3 consecutive goal turns on the same genuine blocker), or 'paused' (only if the user explicitly asked to pause).",
+			"Update the active goal: set/clear verifyCmd, adjust time/cost/context/token budgets for the user, or transition status ('complete' after full verification, 'blocked' after 3 consecutive turns on the same blocker, or 'paused' if explicitly requested).",
 		parameters: GoalUpdateParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!goal) {
@@ -395,7 +531,111 @@ export default function goalExtension(pi: ExtensionAPI) {
 				};
 			}
 
-			// Track blocker streak even if the 3-turn gate rejects marking 'blocked' yet
+			const updates: string[] = [];
+
+			// 1. Apply verifier / budget adjustments (allowed while active or paused)
+			if (params.verifyCmd !== undefined) {
+				const trimmed = params.verifyCmd.trim();
+				goal.verifyCmd = trimmed || undefined;
+				updates.push(trimmed ? `verifyCmd="${trimmed}"` : "verifyCmd cleared");
+			}
+
+			if (params.timeBudget !== undefined) {
+				const raw = params.timeBudget.trim();
+				if (!raw || raw.toLowerCase() === "none" || raw === "0") {
+					goal.timeBudgetMs = undefined;
+					goal.budgetWrapUpSent = false;
+					updates.push("timeBudget cleared");
+				} else {
+					const ms = parseDurationMs(raw);
+					if (ms === undefined) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Invalid timeBudget "${params.timeBudget}". Use e.g. '30m', '1h30m', '90s', or '' to clear.`,
+								},
+							],
+							isError: true,
+							details: { goal },
+						};
+					}
+					goal.timeBudgetMs = ms;
+					goal.budgetWrapUpSent = false;
+					updates.push(`timeBudget=${formatGoalDuration(ms)}`);
+				}
+			}
+
+			if (params.costBudgetUsd !== undefined) {
+				if (params.costBudgetUsd <= 0) {
+					goal.costBudgetUsd = undefined;
+					goal.budgetWrapUpSent = false;
+					updates.push("costBudget cleared");
+				} else {
+					goal.costBudgetUsd = params.costBudgetUsd;
+					goal.budgetWrapUpSent = false;
+					updates.push(`costBudget=${formatCostUsd(params.costBudgetUsd)}`);
+				}
+			}
+
+			if (params.contextBudgetPct !== undefined) {
+				if (params.contextBudgetPct <= 0) {
+					goal.contextBudgetPct = undefined;
+					goal.budgetWrapUpSent = false;
+					updates.push("contextBudget cleared");
+				} else {
+					goal.contextBudgetPct = params.contextBudgetPct;
+					goal.budgetWrapUpSent = false;
+					updates.push(`contextBudget=${params.contextBudgetPct}%`);
+				}
+			}
+
+			if (params.tokenBudget !== undefined) {
+				if (params.tokenBudget <= 0) {
+					goal.tokenBudget = undefined;
+					goal.budgetWrapUpSent = false;
+					updates.push("tokenBudget cleared");
+				} else {
+					goal.tokenBudget = Math.round(params.tokenBudget);
+					goal.budgetWrapUpSent = false;
+					updates.push(`tokenBudget=${formatTokensCompact(goal.tokenBudget)}`);
+				}
+			}
+
+			if (params.summary && !params.status) {
+				goal.summary = params.summary;
+				updates.push("summary updated");
+			}
+
+			// If no status transition requested, save config updates and return
+			if (!params.status) {
+				if (updates.length === 0) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "No changes provided. Specify status, verifyCmd, or a budget field.",
+							},
+						],
+						isError: true,
+						details: { goal },
+					};
+				}
+				goal.updatedAt = Date.now();
+				persistGoal(goal);
+				syncStatus(ctx);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Goal updated (${updates.join(", ")}). ${formatGoalUsageSummary(goal, getLiveMetrics(ctx))}`,
+						},
+					],
+					details: { goal },
+				};
+			}
+
+			// 2. Status transitions
 			if (params.status === "blocked") {
 				const reason = (params.blocker ?? params.summary ?? "").trim();
 				if (!reason) {
@@ -469,12 +709,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 					label: "Goal complete",
 					activity: (params.summary ?? goal.objective).slice(0, 80),
 				});
-				const elapsed = formatGoalDuration(goal.endedAt - goal.createdAt);
+				const usage = formatGoalUsageSummary(goal, getLiveMetrics(ctx, goal.endedAt));
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Goal completed in ${elapsed} (${goal.turnsUsed} continuation turns, ${formatTokensCompact(goal.tokensUsed)} tokens).${params.summary ? ` ${params.summary}` : ""}`,
+							text: `Goal completed (${usage}).${params.summary ? ` ${params.summary}` : ""}`,
 						},
 					],
 					details: { goal },
@@ -484,9 +724,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 			// paused
 			persistGoal(goal);
 			syncStatus(ctx);
-			emitStatusbar({
-				action: "clear",
-			});
+			emitStatusbar({ action: "clear" });
 			return {
 				content: [{ type: "text", text: "Goal paused. User can resume with /goal resume." }],
 				details: { goal },
@@ -498,7 +736,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("goal", {
 		description:
-			"Persistent autonomous goal mode (/goal [--verify \"<cmd>\"] [--max-turns N] [--budget 500k] <objective> | status | pause | resume | done | clear)",
+			"Persistent autonomous goal mode (/goal [--verify \"<cmd>\"] [--time 30m] [--cost $5] [--context 80%] [--tokens 500k] <objective> | status | pause | resume | done | clear)",
 		handler: async (rawArgs, ctx) => {
 			const parsed = parseGoalCommand(rawArgs);
 
@@ -507,10 +745,13 @@ export default function goalExtension(pi: ExtensionAPI) {
 					[
 						"/goal <objective>                    Start a persistent autonomous goal",
 						'/goal --verify "<cmd>" <objective>   Require <cmd> to pass before completion',
-						"/goal --max-turns N <objective>      Cap auto-continuation turns",
-						"/goal --budget 500k <objective>      Soft token budget before wrap-up",
-						"/goal status                         Inspect current goal",
-						"/goal pause | resume                 Pause or resume the goal",
+						"/goal --time 30m <objective>         Soft wall-clock time budget (e.g. 90s, 30m, 1h30m)",
+						"/goal --cost $5 <objective>          Soft USD cost budget (e.g. $5, 2.50)",
+						"/goal --context 80% <objective>      Soft context window % budget (1..100%)",
+						"/goal --tokens 500k <objective>      Soft token budget (e.g. 500k, 1.5M)",
+						"/goal --budget <val> <objective>     Smart shorthand ($5 | 30m | 80% | 500k)",
+						"/goal status                         Inspect current goal & budgets",
+						"/goal pause | resume [note]          Pause or resume the goal",
 						"/goal done [note]                    Mark current goal complete",
 						"/goal clear                          Cancel and clear current goal",
 					].join("\n"),
@@ -524,9 +765,9 @@ export default function goalExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No active goal. Start one with: /goal <objective>", "info");
 					return;
 				}
-				const elapsed = formatGoalDuration((goal.endedAt ?? Date.now()) - goal.createdAt);
+				const usage = formatGoalUsageSummary(goal, getLiveMetrics(ctx));
 				ctx.ui.notify(
-					`Goal [${goal.status}] (${elapsed}, turns ${goal.turnsUsed}${goal.maxTurns ? `/${goal.maxTurns}` : ""}, ${formatTokensCompact(goal.tokensUsed)} tok): ${goal.objective}`,
+					`Goal [${goal.status}] (${usage}${goal.verifyCmd ? ` · verify: ${goal.verifyCmd}` : ""}): ${goal.objective}`,
 					"info",
 				);
 				return;
@@ -554,6 +795,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 				goal.status = "active";
 				goal.consecutiveBlockerTurns = 0;
 				goal.lastBlocker = undefined;
+				goal.budgetWrapUpSent = false;
 				goal.endedAt = undefined;
 				goal.updatedAt = Date.now();
 				persistGoal(goal);
@@ -616,7 +858,9 @@ export default function goalExtension(pi: ExtensionAPI) {
 				id: crypto.randomUUID().slice(0, 8),
 				objective,
 				verifyCmd: parsed.verifyCmd,
-				maxTurns: parsed.maxTurns,
+				timeBudgetMs: parsed.timeBudgetMs,
+				costBudgetUsd: parsed.costBudgetUsd,
+				contextBudgetPct: parsed.contextBudgetPct,
 				tokenBudget: parsed.tokenBudget,
 			});
 			persistGoal(created);

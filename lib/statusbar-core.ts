@@ -145,7 +145,7 @@ export function buildBarTrack(
  *   42% ████████░░░░░░░░░░░░ 5/12 [01:23<01:55] · Running integration tests
  *
  * Example (indeterminate):
- *   ··· ░░░░████░░░░░░░░░░░░ [00:42<??:??] · Indexing repository files
+ *  ░░░░████░░░░░░░░░░░░ [00:42<??:??] · Indexing repository files
  *
  * Example (done):
  *  100% ████████████████████ 12/12 [02:18<00:00] ✓ All checks passed
@@ -164,13 +164,16 @@ export function renderStatusbarLine(
 	const narrow = opts.width < 72;
 	const barWidth = opts.barWidth ?? (narrow ? 10 : opts.width < 100 ? 14 : 20);
 
-	const pctStr = pct !== null ? `${String(pct).padStart(3, " ")}%` : " ···";
-	const pctStyled =
-		state.phase === "done"
+	const pctStr = pct !== null ? `${String(pct).padStart(3, " ")}%` : "";
+	const pctStyled = pctStr
+		? state.phase === "done"
 			? palette.success(pctStr)
 			: state.phase === "error"
 				? palette.error(pctStr)
-				: palette.accent(pctStr);
+				: palette.accent(pctStr)
+		: "";
+	const pctLeadPlain = pctStr ? `${pctStr} ` : "";
+	const pctLeadStyled = pctStyled ? `${pctStyled} ` : "";
 
 	const track = buildBarTrack(pct, barWidth, state.phase, opts.frame ?? 0, palette);
 
@@ -200,9 +203,9 @@ export function renderStatusbarLine(
 			: actPart || labelPart;
 
 	// Compute plain prefix length so we can truncate `desc` cleanly without breaking ANSI codes
-	const plainPrefix = `${pctStr} ${"█".repeat(barWidth)}${countStr} ${timeStr}${desc ? " · " : ""}`;
+	const plainPrefix = `${pctLeadPlain}${"█".repeat(barWidth)}${countStr} ${timeStr}${desc ? " · " : ""}`;
 	const styledPrefix =
-		`${pctStyled} ${track}${countStr ? palette.muted(countStr) : ""} ${palette.muted(timeStr)}` +
+		`${pctLeadStyled}${track}${countStr ? palette.muted(countStr) : ""} ${palette.muted(timeStr)}` +
 		(desc ? ` ${sepIcon} ` : "");
 
 	if (!desc) {
@@ -211,7 +214,7 @@ export function renderStatusbarLine(
 
 	const avail = opts.width - plainPrefix.length;
 	if (avail <= 2) {
-		return `${pctStyled} ${track} ${palette.muted(timeStr)}`;
+		return `${pctLeadStyled}${track} ${palette.muted(timeStr)}`;
 	}
 	const clipped = desc.length > avail ? `${desc.slice(0, Math.max(1, avail - 1))}…` : desc;
 	return `${styledPrefix}${palette.text(clipped)}`;
