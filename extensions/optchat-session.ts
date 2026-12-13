@@ -13,6 +13,10 @@ import os from "node:os";
 import path from "node:path";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, FileEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  cloneProfileForFork,
+  takeoverProfileLock,
+} from "../lib/optchat-session-core.ts";
 
 const BINDING_TYPE = "optchat.profile";
 const DEFAULT_VIEW_BUDGET = 128_000;
@@ -653,29 +657,59 @@ export default function optchatSession(pi: ExtensionAPI) {
     requestFooterRender?.();
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     const flagAgent = pi.getFlag("optchat-agent");
     if (flagAgent !== undefined) return;
 
     const flagProfile = pi.getFlag("optchat-profile");
     const entries = ctx.sessionManager.getEntries();
     const existing = boundProfile(entries);
+    const sid = ctx.sessionManager.getSessionId();
+    const expectedSessionProfile = sessionProfileName(sid);
 
-    if (existing) {
-      activeProfile = existing;
-      ensureSessionProfile(existing);
-    } else if (typeof flagProfile === "string" && flagProfile.trim()) {
+    if (typeof flagProfile === "string" && flagProfile.trim()) {
       activeProfile = flagProfile.trim();
       ensureSessionProfile(activeProfile);
+    } else if (existing) {
+      // Detect forked/cloned sessions: SessionManager copies the parent's `optchat.profile`
+      // entry (`s-<parentSid>`), so if `existing` is a per-session `s-*` profile for a
+      // *different* session ID, clone it into `s-<thisSid>` and rebind so the fork never
+      // collides on the parent's lock.sock or mutates the parent's memory.
+      const isOtherSessionProfile =
+        existing.startsWith(PROFILE_PREFIX) && existing !== expectedSessionProfile;
+      if (isOtherSessionProfile && (event.reason === "fork" || ctx.sessionManager.getHeader()?.parentSession)) {
+        const srcDir = profileDir(existing);
+        const dstDir = profileDir(expectedSessionProfile);
+        cloneProfileForFork(srcDir, dstDir);
+        ensureSessionProfile(expectedSessionProfile);
+        pi.appendEntry(BINDING_TYPE, { name: expectedSessionProfile });
+        activeProfile = expectedSessionProfile;
+      } else {
+        activeProfile = existing;
+        ensureSessionProfile(existing);
+      }
     } else if (process.env.OPTCHAT_PROFILE?.trim()) {
       activeProfile = process.env.OPTCHAT_PROFILE.trim();
       ensureSessionProfile(activeProfile);
     } else {
-      const sid = ctx.sessionManager.getSessionId();
-      const name = sessionProfileName(sid);
-      ensureSessionProfile(name);
-      pi.appendEntry(BINDING_TYPE, { name });
-      activeProfile = name;
+      ensureSessionProfile(expectedSessionProfile);
+      pi.appendEntry(BINDING_TYPE, { name: expectedSessionProfile });
+      activeProfile = expectedSessionProfile;
+    }
+
+    // Before `pi-optchat` (which loads after auto-discovered extensions) tries to lock
+    // `activeProfile`, check if another local Pi process still holds `lock.sock` for this
+    // session's profile (e.g. resuming a session that's still open in another pane, or
+    // restarting after a Pi upgrade). Take over the lock cleanly instead of letting
+    // `pi-optchat` fall into the "Start a connected subagent conversation here" menu.
+    if (activeProfile) {
+      const takeover = await takeoverProfileLock(profileDir(activeProfile));
+      if (takeover.takenOver && takeover.previousPid) {
+        ctx.ui.notify(
+          `Took over OptChat profile ${activeProfile} from previous Pi (PID ${takeover.previousPid}).`,
+          "info",
+        );
+      }
     }
 
     cachedStats = readOptchatStats(activeProfile);

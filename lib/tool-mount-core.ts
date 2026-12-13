@@ -33,6 +33,7 @@ export const CORE_TOOL_NAMES = new Set<string>([
 	"session_state",
 	"mount_tools",
 	"probe",
+	"statusbar",
 ]);
 
 /**

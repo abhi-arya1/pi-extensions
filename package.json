@@ -27,7 +27,8 @@
       "./extensions/tui-turbo.ts",
       "./extensions/meter.ts",
       "./extensions/tool-mount.ts",
-      "./extensions/probe.ts"
+      "./extensions/probe.ts",
+      "./extensions/statusbar.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
