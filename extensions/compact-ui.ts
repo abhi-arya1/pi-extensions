@@ -4,6 +4,7 @@ import type {
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { formatDurationPrecise } from "../lib/time.ts";
 
 type ToolRenderer = ToolRenderers;
 type ToolResultRendererContext = Parameters<NonNullable<ToolRenderers["renderResult"]>>[3];
@@ -53,7 +54,7 @@ const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOut
 
 function formatDuration(ms?: number): string {
 	if (ms === undefined) return "";
-	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+	return formatDurationPrecise(ms, 1);
 }
 
 function formatCost(cost: number): string {

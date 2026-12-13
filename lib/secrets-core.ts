@@ -14,6 +14,8 @@
  *      responses, headers, stdout, stderr, and error messages.
  */
 
+import { formatDurationHuman, parseDurationMs } from "./time.ts";
+
 export const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
 export const PLACEHOLDER_RE = /\{\{([A-Z][A-Z0-9_]{0,63})\}\}/g;
 export const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
@@ -55,21 +57,8 @@ export function parseTtl(raw: string): number | null {
 	if (s === "never" || s === "session" || s === "none" || s === "0") {
 		return null;
 	}
-	const re = /(\d+)\s*(ms|s|m|h|d)/g;
-	let total = 0;
-	let matched = 0;
-	let m: RegExpExecArray | null;
-	while ((m = re.exec(s)) !== null) {
-		matched += m[0].length;
-		const n = Number(m[1]);
-		const unit = m[2];
-		if (unit === "ms") total += n;
-		else if (unit === "s") total += n * 1000;
-		else if (unit === "m") total += n * 60 * 1000;
-		else if (unit === "h") total += n * 60 * 60 * 1000;
-		else if (unit === "d") total += n * 24 * 60 * 60 * 1000;
-	}
-	if (matched === 0 || matched !== s.replace(/\s+/g, "").length || total <= 0) {
+	const total = parseDurationMs(s);
+	if (total === undefined) {
 		throw new Error(`Invalid duration "${raw}". Examples: 10m, 1h, 30s, 1h30m, never`);
 	}
 	return total;
@@ -79,14 +68,7 @@ export function formatRemaining(expiresAt: number | null, now = Date.now()): str
 	if (expiresAt === null) return "session";
 	const ms = expiresAt - now;
 	if (ms <= 0) return "expired";
-	const secs = Math.ceil(ms / 1000);
-	if (secs < 60) return `${secs}s`;
-	const mins = Math.floor(secs / 60);
-	const remSecs = secs % 60;
-	if (mins < 60) return remSecs > 0 ? `${mins}m${remSecs}s` : `${mins}m`;
-	const hrs = Math.floor(mins / 60);
-	const remMins = mins % 60;
-	return remMins > 0 ? `${hrs}h${remMins}m` : `${hrs}h`;
+	return formatDurationHuman(ms, { rounding: "ceil" });
 }
 
 export class SecretStore {

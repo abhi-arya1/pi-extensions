@@ -3,6 +3,8 @@
  * long-horizon tasks. Zero Pi runtime dependencies so it is fast to test.
  */
 
+import { formatDurationClock } from "./time.ts";
+
 export type StatusbarPhase = "running" | "done" | "error";
 
 export interface StatusbarState {
@@ -62,14 +64,7 @@ export function sanitizeOneLine(text: string): string {
 }
 
 export function formatDurationCompact(sec: number): string {
-	const s = Math.max(0, Math.floor(sec));
-	const h = Math.floor(s / 3600);
-	const m = Math.floor((s % 3600) / 60);
-	const r = s % 60;
-	if (h > 0) {
-		return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
-	}
-	return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+	return formatDurationClock(sec);
 }
 
 export function computePercent(state: StatusbarState): number | null {

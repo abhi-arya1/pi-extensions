@@ -55,6 +55,7 @@ import {
 	writeGlobalStore,
 } from "../lib/automation-store.ts";
 import { nextCronTime, parseAtTime, parseCron } from "../lib/cron.ts";
+import { formatDurationHuman } from "../lib/time.ts";
 
 const STATUS_KEY = "active-automations";
 const SESSION_ENTRY_TYPE = "automation-state";
@@ -120,16 +121,7 @@ function singleLine(text: string, max = 72): string {
 }
 
 function formatDuration(ms: number): string {
-	const sec = Math.max(0, Math.round(ms / 1000));
-	if (sec < 60) return `${sec}s`;
-	if (sec < 3600) {
-		const m = Math.floor(sec / 60);
-		const s = sec % 60;
-		return s ? `${m}m${s}s` : `${m}m`;
-	}
-	const h = Math.floor(sec / 3600);
-	const m = Math.floor((sec % 3600) / 60);
-	return m ? `${h}h${m}m` : `${h}h`;
+	return formatDurationHuman(ms);
 }
 
 function verifyHmacSignature(secret: string, rawBody: Buffer, header: string | undefined): boolean {

@@ -7,6 +7,10 @@
  * time / cost / context / token budgets (no arbitrary max-turns cap).
  */
 
+import { formatDurationHuman, parseDurationMs } from "./time.ts";
+
+export { parseDurationMs };
+
 export type GoalStatus = "active" | "paused" | "complete" | "blocked" | "cancelled";
 
 export interface GoalBudgets {
@@ -94,26 +98,6 @@ export function parseCompactTokenCount(raw: string): number | undefined {
 	if (suffix === "k") return Math.round(n * 1_000);
 	if (suffix === "m") return Math.round(n * 1_000_000);
 	return Math.round(n);
-}
-
-/**
- * Parse a human duration string into milliseconds.
- * Supports compound and single forms: `90s`, `30m`, `2h`, `1h30m`, `1.5h`, `2m30s`, `45m`.
- */
-export function parseDurationMs(raw: string): number | undefined {
-	const trimmed = raw.trim().toLowerCase();
-	if (!trimmed) return undefined;
-
-	// Compound form like 1h30m, 2m15s, 1h20m30s
-	const compound = trimmed.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/);
-	if (compound && (compound[1] || compound[2] || compound[3])) {
-		const h = compound[1] ? Number(compound[1]) : 0;
-		const m = compound[2] ? Number(compound[2]) : 0;
-		const s = compound[3] ? Number(compound[3]) : 0;
-		const totalMs = Math.round((h * 3600 + m * 60 + s) * 1000);
-		if (Number.isFinite(totalMs) && totalMs > 0) return totalMs;
-	}
-	return undefined;
 }
 
 /**
@@ -282,13 +266,7 @@ export function formatCostUsd(usd: number): string {
 }
 
 export function formatGoalDuration(ms: number): string {
-	const totalSec = Math.max(0, Math.floor(ms / 1000));
-	const h = Math.floor(totalSec / 3600);
-	const m = Math.floor((totalSec % 3600) / 60);
-	const s = totalSec % 60;
-	if (h > 0) return s > 0 ? `${h}h ${m}m ${s}s` : `${h}h ${m}m`;
-	if (m > 0) return s > 0 ? `${m}m ${s}s` : `${m}m`;
-	return `${s}s`;
+	return formatDurationHuman(ms, { spaced: true, includeSecondsOverHour: true, rounding: "floor" });
 }
 
 export function createGoalState(opts: {

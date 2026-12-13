@@ -18,6 +18,7 @@ import {
 	type QueryActivePayload,
 	type WakeSignal,
 } from "../lib/autonomy-signals.ts";
+import { formatDurationSeconds } from "../lib/time.ts";
 
 /**
  * Bash Plus (`bash-plus.ts`)
@@ -100,11 +101,7 @@ function tempDir(): string {
 }
 
 function formatDuration(ms: number): string {
-	const secs = Math.max(0, Math.round(ms / 100) / 10);
-	if (secs < 60) return `${secs.toFixed(1)}s`;
-	const mins = Math.floor(secs / 60);
-	const rem = Math.round(secs % 60);
-	return `${mins}m${rem}s`;
+	return formatDurationSeconds(ms);
 }
 
 function formatBytes(n: number): string {

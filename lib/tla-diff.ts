@@ -7,6 +7,8 @@
  * inside TLA+ functions and records.
  */
 
+import { formatDurationPrecise } from "./time.ts";
+
 export interface EverystateTraceStep {
 	state?: Record<string, string> | number;
 	action?: string | null;
@@ -371,7 +373,7 @@ export function formatNumber(n?: number): string {
 }
 
 export function formatDuration(ms: number): string {
-	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
+	return formatDurationPrecise(ms, 2);
 }
 
 /**

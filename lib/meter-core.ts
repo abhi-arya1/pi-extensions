@@ -3,6 +3,8 @@
  * Kept free of Pi runtime imports so it can be unit-tested directly with `node --test`.
  */
 
+import { formatDurationHuman, MS_PER_SECOND } from "./time.ts";
+
 export interface MeterUsageTotals {
 	inputTokens: number;
 	outputTokens: number;
@@ -138,13 +140,7 @@ export function formatTokensCompact(n: number): string {
 
 export function formatElapsed(sec: number): string {
 	if (!Number.isFinite(sec) || sec < 0) return "0s";
-	if (sec < 60) return `${Math.round(sec)}s`;
-	const mins = Math.floor(sec / 60);
-	const rem = Math.round(sec % 60);
-	if (mins < 60) return `${mins}m${rem > 0 ? `${rem}s` : ""}`;
-	const hrs = Math.floor(mins / 60);
-	const m = mins % 60;
-	return `${hrs}h${m}m`;
+	return formatDurationHuman(sec * MS_PER_SECOND);
 }
 
 /**

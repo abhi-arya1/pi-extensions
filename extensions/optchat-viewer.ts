@@ -21,6 +21,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { formatClockTime, formatDurationSpan } from "../lib/time.ts";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
@@ -138,21 +139,11 @@ function formatBytes(bytes: number): string {
 }
 
 function formatDuration(firstIso?: string, lastIso?: string): string {
-  if (!firstIso || !lastIso) return "";
-  const ms = new Date(lastIso).getTime() - new Date(firstIso).getTime();
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  const mins = Math.round(ms / 60_000);
-  if (mins < 60) return `${mins}m`;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return formatDurationSpan(firstIso, lastIso);
 }
 
 function formatClock(iso?: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return formatClockTime(iso);
 }
 
 function oneLine(s: string): string {

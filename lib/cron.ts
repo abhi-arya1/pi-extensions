@@ -11,6 +11,8 @@
  *   - Shorthands: @hourly, @daily, @midnight, @weekly, @monthly
  */
 
+import { parseDurationMs } from "./time.ts";
+
 export interface CronSchedule {
 	raw: string;
 	minutes: Set<number>;
@@ -234,24 +236,10 @@ export function parseAtTime(input: string | number, nowMs = Date.now()): number 
 	if (!trimmed) throw new Error("Empty `at` time");
 
 	// Relative duration: optional "in " prefix followed by one or more <num><unit> tokens
-	// (no trailing \b so compact chains like "1h30m" or "2m15s" match cleanly)
 	const relBody = trimmed.replace(/^in\s+/i, "");
-	const tokenRe = /(\d+(?:\.\d+)?)\s*(ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|hr|h|days?|d)(?=\s|,|$|\d)/gi;
-	let matchedLen = 0;
-	let totalMs = 0;
-	for (const m of relBody.matchAll(tokenRe)) {
-		const val = Number.parseFloat(m[1]);
-		const unit = m[2].toLowerCase();
-		matchedLen += m[0].length;
-		if (unit === "ms") totalMs += val;
-		else if (unit.startsWith("s")) totalMs += val * 1000;
-		else if (unit.startsWith("m")) totalMs += val * 60_000;
-		else if (unit.startsWith("h")) totalMs += val * 3_600_000;
-		else if (unit.startsWith("d")) totalMs += val * 86_400_000;
-	}
-	const stripped = relBody.replace(tokenRe, "").replace(/[\s,and]+/gi, "");
-	if (matchedLen > 0 && stripped.length === 0) {
-		return nowMs + Math.round(totalMs);
+	const relMs = parseDurationMs(relBody);
+	if (relMs !== undefined) {
+		return nowMs + relMs;
 	}
 
 	const parsed = Date.parse(trimmed);
