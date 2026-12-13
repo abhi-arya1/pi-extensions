@@ -303,18 +303,95 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// If an agent run ends while a bar is still marked "running", auto-finish/clear it
-	// so a stale bar never lingers forever after an abort or completed turn.
-	pi.on("agent_end", (_event, ctx) => {
-		if (state && state.phase === "running") {
-			state.phase = "done";
-			state.endedAt = Date.now();
-			if (typeof state.total === "number" && state.total > 0) {
-				state.current = state.total;
+	// Shared event bus bridge so companion extensions (e.g. /goal) can mirror progress
+	// into the statusbar without coupling directly to this file.
+	pi.events.on("statusbar:set", (raw: unknown) => {
+		const payload = raw as
+			| {
+					action?: "start" | "update" | "finish" | "error" | "clear";
+					label?: string;
+					activity?: string;
+					current?: number;
+					total?: number;
+					etaSec?: number;
+					owner?: string;
+			  }
+			| undefined;
+		if (!payload || !lastCtx) return;
+		const now = Date.now();
+		if (payload.action === "clear") {
+			unmountWidget(lastCtx);
+			return;
+		}
+		if (payload.action === "start" || !state) {
+			state = {
+				phase: payload.action === "error" ? "error" : payload.action === "finish" ? "done" : "running",
+				label: payload.label,
+				activity: payload.activity ?? "",
+				current: payload.current,
+				total: payload.total,
+				startedAt: now,
+				endedAt: payload.action === "finish" || payload.action === "error" ? now : undefined,
+				etaSec: payload.etaSec,
+			};
+			mountWidget(lastCtx);
+			if (state.phase === "done" || state.phase === "error") {
+				scheduleAutoClear(lastCtx);
 			}
+			return;
+		}
+		if (payload.label !== undefined) state.label = payload.label;
+		if (payload.activity !== undefined) state.activity = payload.activity;
+		if (payload.current !== undefined) state.current = payload.current;
+		if (payload.total !== undefined) state.total = payload.total;
+		if (payload.etaSec !== undefined) state.etaSec = payload.etaSec;
+		if (payload.action === "finish") {
+			state.phase = "done";
+			state.endedAt = now;
+			if (typeof state.total === "number" && state.total > 0) state.current = state.total;
+			state.etaSec = 0;
+			mountWidget(lastCtx);
+			scheduleAutoClear(lastCtx);
+		} else if (payload.action === "error") {
+			state.phase = "error";
+			state.endedAt = now;
+			state.etaSec = undefined;
+			mountWidget(lastCtx);
+			scheduleAutoClear(lastCtx);
+		} else {
+			state.phase = "running";
+			state.endedAt = undefined;
+			mountWidget(lastCtx);
+		}
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		lastCtx = ctx;
+	});
+
+	// Only auto-finish when the agent settles cleanly — NOT on Ctrl+C / Esc abort.
+	// On abort (`event.aborted === true`), mark interrupted at the current progress
+	// instead of falsely jumping to 100% ✓.
+	pi.on("agent_settled", (event, ctx) => {
+		lastCtx = ctx;
+		if (!state || state.phase !== "running") return;
+		if (event.aborted) {
+			state.phase = "error";
+			state.endedAt = Date.now();
+			state.etaSec = undefined;
+			state.activity = state.activity ? `${state.activity} (interrupted)` : "Interrupted";
 			requestRender?.();
 			scheduleAutoClear(ctx);
+			return;
 		}
+		state.phase = "done";
+		state.endedAt = Date.now();
+		if (typeof state.total === "number" && state.total > 0) {
+			state.current = state.total;
+		}
+		state.etaSec = 0;
+		requestRender?.();
+		scheduleAutoClear(ctx);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {

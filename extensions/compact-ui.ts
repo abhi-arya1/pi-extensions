@@ -330,7 +330,7 @@ function wrapExpanded(child: any, theme: any, isError: boolean, isPending: boole
 }
 
 function renderExpandedFallbackCall(toolName: string, args: any, theme: any, context: any, fallback?: ToolRenderer): Box {
-	const isPending = Boolean(context.isPartial || !context.argsComplete);
+	const isPending = Boolean((context.isPartial || !context.argsComplete) && !context.isError);
 	if (fallback?.renderCall) {
 		const inner = fallback.renderCall(args, theme, { ...context, lastComponent: undefined });
 		return wrapExpanded(inner, theme, Boolean(context.isError), isPending);
@@ -378,20 +378,24 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined): ToolRenderer
 
 			// Never dump raw JS code in collapsed mode — only show a tiny status while streaming args
 			// before nested tool calls appear. Ctrl+O / click still expands the full script.
-			if (!context.argsComplete) {
-				component.addChild(
-					new SingleLineList(
-						[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "preparing tools…")}`],
-						theme.fg("dim", "…"),
-					),
-				);
-			} else if (context.isPartial && !context.state?.hasNestedCalls) {
-				component.addChild(
-					new SingleLineList(
-						[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "running…")}`],
-						theme.fg("dim", "…"),
-					),
-				);
+			// When aborted mid-stream, `argsComplete` can remain false while `isError` is true —
+			// let `renderResult` own the single error line instead of showing a stale ◐ row above it.
+			if (!context.isError) {
+				if (!context.argsComplete) {
+					component.addChild(
+						new SingleLineList(
+							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "preparing tools…")}`],
+							theme.fg("dim", "…"),
+						),
+					);
+				} else if (context.isPartial && !context.state?.hasNestedCalls) {
+					component.addChild(
+						new SingleLineList(
+							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "running…")}`],
+							theme.fg("dim", "…"),
+						),
+					);
+				}
 			}
 			return component;
 		},
@@ -461,7 +465,7 @@ function buildAskQuestionsRenderer(fallback: ToolRenderer | undefined): ToolRend
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = context.isPartial || !context.argsComplete;
+			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
 			if (!isRunning) return component;
 			const summary = summarizeArgs("ask_questions", args);
 			component.addChild(
@@ -553,7 +557,7 @@ function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefin
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = context.isPartial || !context.argsComplete;
+			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
 			if (!isRunning) return component;
 			const argSummary = formatCmdArgs(args);
 			component.addChild(
@@ -645,7 +649,7 @@ function buildGenericCompactRenderer(toolName: string, fallback: ToolRenderer | 
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = context.isPartial || !context.argsComplete;
+			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
 			if (!isRunning) return component;
 			const argSummary = summarizeArgs(toolName, args);
 			component.addChild(

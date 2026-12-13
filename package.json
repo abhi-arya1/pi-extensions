@@ -28,7 +28,8 @@
       "./extensions/meter.ts",
       "./extensions/tool-mount.ts",
       "./extensions/probe.ts",
-      "./extensions/statusbar.ts"
+      "./extensions/statusbar.ts",
+      "./extensions/goal.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"

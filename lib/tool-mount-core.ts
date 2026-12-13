@@ -34,6 +34,9 @@ export const CORE_TOOL_NAMES = new Set<string>([
 	"mount_tools",
 	"probe",
 	"statusbar",
+	"goal_get",
+	"goal_create",
+	"goal_update",
 ]);
 
 /**
