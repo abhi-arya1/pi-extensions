@@ -17,16 +17,29 @@
  *        injects `/reload` + Enter into this pane via `rex send` / `rex send-key`
  *        (using `rex whoami --json` to target our exact session & block).
  *     3. On the subsequent `session_start` with `reason === "reload"`, if a pending
- *        `self-reload-resume` marker exists, it immediately triggers a follow-up turn
- *        via `pi.sendMessage(..., { triggerTurn: true })` so the agent can verify its
- *        newly loaded tools/extensions autonomously.
+ *        `self-reload-resume` marker exists, it arms the follow-up and waits until
+ *        `resources_discover` (which Pi runs strictly *after* every extension's
+ *        `session_start` hook has resolved — including slow async hooks like
+ *        `pi-better-devin-auth` and `pi-optchat`'s `openProfile`) before triggering
+ *        `pi.sendMessage(..., { triggerTurn: true })`.
+ *        Without waiting for `session_start` to finish, `self-reload.ts` (loaded
+ *        before `pi-optchat`) can fire `sendMessage` mid-reload before `pi-optchat`
+ *        re-opens its profile, causing OptChat to miss `before_agent_start` /
+ *        `message_end` for the resume message and abort on the next turn with:
+ *        "OptChat has no current user message; refusing to send historical context."
  */
 
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
+import {
+	RESUME_ENTRY_TYPE,
+	createResumeScheduler,
+	findPendingResume,
+	formatResumeMessage,
+	type ResumeScheduler,
+} from "../lib/self-reload-core.ts";
 
-const RESUME_ENTRY_TYPE = "self-reload-resume";
 const STATUS_KEY = "self-reload";
 
 interface PendingReload {
@@ -87,17 +100,15 @@ async function sendReloadViaRex(target: RexTarget): Promise<void> {
 export default function selfReloadExtension(pi: ExtensionAPI) {
 	let pendingReload: PendingReload | null = null;
 	let firingTimer: ReturnType<typeof setTimeout> | null = null;
-	let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+	let resumeScheduler: ResumeScheduler | null = null;
 
 	const clearTimers = () => {
 		if (firingTimer) {
 			clearTimeout(firingTimer);
 			firingTimer = null;
 		}
-		if (resumeTimer) {
-			clearTimeout(resumeTimer);
-			resumeTimer = null;
-		}
+		resumeScheduler?.cancel();
+		resumeScheduler = null;
 	};
 
 	const setStatus = (ctx: ExtensionContext, text: string | undefined) => {
@@ -106,31 +117,23 @@ export default function selfReloadExtension(pi: ExtensionAPI) {
 	};
 
 	// After a reload completes, check if we had a pending followUp prompt to resume with.
+	// Do NOT call pi.sendMessage() inside a short fixed timer from session_start:
+	// Pi awaits session_start handlers sequentially, so extensions loaded after us
+	// (e.g. pi-better-devin-auth doing network auth/quota fetches, then pi-optchat
+	// opening its profile) may still be running. Firing early causes pi-optchat to
+	// miss before_agent_start/message_end and abort the turn on the next tool step.
+	// Instead, arm resumeScheduler and dispatch once `resources_discover` fires (which
+	// AgentSession.reload() runs strictly AFTER all session_start handlers finish).
 	pi.on("session_start", (event, ctx) => {
 		if (event.reason !== "reload") return;
 
-		let latestResume: { followUp?: string; reason?: string; requestedAt?: number; consumed?: boolean } | null = null;
+		let pending = null;
 		try {
-			const entries = ctx.sessionManager.getEntries();
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const e = entries[i] as any;
-				if (e.type === "custom" && e.customType === RESUME_ENTRY_TYPE && e.data) {
-					latestResume = e.data;
-					break;
-				}
-			}
+			pending = findPendingResume(ctx.sessionManager.getEntries() as any[]);
 		} catch {
 			// ignore
 		}
-
-		if (
-			!latestResume ||
-			latestResume.consumed ||
-			!latestResume.followUp ||
-			(typeof latestResume.requestedAt === "number" && Date.now() - latestResume.requestedAt > 120_000)
-		) {
-			return;
-		}
+		if (!pending) return;
 
 		// Mark consumed immediately so a future manual /reload doesn't re-trigger it.
 		try {
@@ -142,37 +145,39 @@ export default function selfReloadExtension(pi: ExtensionAPI) {
 			// ignore
 		}
 
-		const followUp = latestResume.followUp;
-		const reason = latestResume.reason;
-
 		if (ctx.hasUI) {
 			ctx.ui.notify(
-				reason ? `Reloaded (${reason}) — resuming` : "Reloaded — resuming",
+				pending.reason ? `Reloaded (${pending.reason}) — resuming` : "Reloaded — resuming",
 				"info",
 			);
 		}
 
-		// Slight delay so all extensions finish their session_start hooks first.
-		resumeTimer = setTimeout(() => {
-			resumeTimer = null;
-			try {
-				pi.sendMessage(
-					{
-						customType: "self-reload",
-						content: [
-							reason
-								? `[Pi session reloaded: ${reason}]`
-								: "[Pi session reloaded]",
-							followUp,
-						].join("\n\n"),
-						display: true,
-					},
-					{ triggerTurn: true },
-				);
-			} catch {
-				// ignore
-			}
-		}, 350);
+		resumeScheduler?.cancel();
+		resumeScheduler = createResumeScheduler({
+			isIdle: () => ctx.isIdle(),
+			send: (req) => {
+				try {
+					pi.sendMessage(
+						{
+							customType: "self-reload",
+							content: formatResumeMessage(req),
+							display: true,
+						},
+						{ triggerTurn: true },
+					);
+				} catch {
+					// ignore
+				}
+			},
+		});
+		resumeScheduler.arm(pending);
+	});
+
+	// Pi calls extendResourcesFromExtensions("reload") strictly after all session_start
+	// handlers (including pi-optchat's async openProfile) have resolved.
+	pi.on("resources_discover", (event) => {
+		resumeScheduler?.onResourcesDiscover(event.reason);
+		return {};
 	});
 
 	// Fire the scheduled reload right after the current agent turn finishes cleanly.
