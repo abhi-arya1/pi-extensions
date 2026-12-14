@@ -45,9 +45,14 @@ export type Hit = {
   canonicalUrl?: string;
   score?: number;
 };
+export type SearchContext = {
+  /** Resolve a credential from the host application, for example Pi's /login state. */
+  getApiKey?: (provider: string) => Promise<string | undefined>;
+};
 export type SearchProvider = (
   request: { query: string; limit: number; domain?: string },
   signal: AbortSignal,
+  context: SearchContext,
 ) => Promise<{ results: Hit[] }>;
 export type Input = {
   type: 'search' | 'open_page';

@@ -1,7 +1,14 @@
 import { Cache, limiter } from './cache.ts';
 import { readPage } from './extract.ts';
 import { webUrl } from './network.ts';
-import { WebError, type SearchProvider, type Page, type Reader, type Input } from './types.ts';
+import {
+  WebError,
+  type SearchProvider,
+  type SearchContext,
+  type Page,
+  type Reader,
+  type Input,
+} from './types.ts';
 
 import { mergeHits, validHits, type ProviderHit } from './results.ts';
 const previewChars = 8000;
@@ -70,7 +77,7 @@ export function createWeb(
   const cache = new Cache<Page | ProviderHit[]>(now);
   const fetchSlot = limiter(5),
     searchSlot = limiter(3);
-  async function run(input: Input, caller?: AbortSignal) {
+  async function run(input: Input, caller?: AbortSignal, context: SearchContext = {}) {
     const signal = AbortSignal.any([
       stop.signal,
       AbortSignal.timeout(20000),
@@ -135,7 +142,7 @@ export function createWeb(
         const request = { query, limit, ...(domain ? { domain } : {}) };
         return cache.read('search:' + JSON.stringify(request), 10 * 60_000, refresh, signal, (shared) =>
           searchSlot(shared, async () => {
-            const response = await provider(request, shared);
+            const response = await provider(request, shared, context);
             return validHits(response.results, domain, limit);
           }),
         );
@@ -144,8 +151,14 @@ export function createWeb(
     signal.throwIfAborted();
     const groups: { query: string; hits: ProviderHit[] }[] = [];
     const errors: string[] = [];
+    let authenticationRequired = false;
     for (const [i, group] of settled.entries()) {
       if (group.status === 'rejected') {
+        if (group.reason instanceof WebError) {
+          errors.push(group.reason.message);
+          if (group.reason.code === 'authentication_required') authenticationRequired = true;
+          continue;
+        }
         // Provider exceptions may contain URLs, headers or secrets. Expose status codes only.
         const status =
           group.reason instanceof Error && /\bHTTP ([45]\d\d)\b/.exec(group.reason.message)?.[1];
@@ -154,11 +167,14 @@ export function createWeb(
       }
       groups.push({ query: queries[i], hits: group.value.value });
     }
-    if (errors.length === queries.length)
+    if (errors.length === queries.length) {
+      if (authenticationRequired)
+        throw new WebError(errors.join('\n'), 'authentication_required');
       throw new WebError(
         errors.join('\n'),
         errors.some((e) => e.includes('HTTP 429')) ? 'rate_limited' : 'network_error',
       );
+    }
     const results = mergeHits(groups, args.excluded);
     const perHit = Math.floor(previewChars / Math.max(1, results.length));
     const preview = results

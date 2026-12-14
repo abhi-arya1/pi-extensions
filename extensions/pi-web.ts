@@ -1,11 +1,15 @@
 /**
- * Lightweight codemode web reader + Exa search extension (`pi-web.ts`).
+ * Lightweight codemode web reader + search extension (`pi-web.ts`).
  *
  * Registers `web__open` and `web__search` in the `web` codemode namespace
  * (`tools.web.open({ url })`, `tools.web.search({ query | queries, domain?, limit? })`).
  *
- * Search uses Exa REST API if `EXA_API_KEY` (or `~/.pi/agent/web-search.json` `exaApiKey`)
- * is configured, otherwise falls back to Exa's free MCP endpoint (`https://mcp.exa.ai/mcp`).
+ * Search provider precedence:
+ *   1. Optional machine-local provider at `~/.pi/agent/local/web-search-provider.{mjs,js}`
+ *      (or `PI_WEB_SEARCH_PROVIDER` env var) exporting a `SearchProvider` as default or `search`.
+ *   2. Exa REST API if `EXA_API_KEY` (or `~/.pi/agent/web-search.json` `exaApiKey`) is configured.
+ *   3. Exa free MCP endpoint (`https://mcp.exa.ai/mcp`) as zero-config fallback.
+ *
  * Heavy multi-provider / YouTube / Chrome-cookie research remains available via
  * `mount_tools({ mount: ["web"] })` (`pi-web-access`).
  */
@@ -13,6 +17,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerWeb } from "../lib/pi-web/index.ts";
 import { type Hit, type SearchProvider, WebError } from "../lib/pi-web/types.ts";
@@ -20,11 +25,15 @@ import { type Hit, type SearchProvider, WebError } from "../lib/pi-web/types.ts"
 const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp?tools=web_search_exa";
 
+function agentDir(): string {
+	return process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+}
+
 function resolveExaApiKey(): string | undefined {
 	const envKey = process.env.EXA_API_KEY?.trim();
 	if (envKey) return envKey;
 	try {
-		const cfgPath = path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "web-search.json");
+		const cfgPath = path.join(agentDir(), "web-search.json");
 		if (!existsSync(cfgPath)) return undefined;
 		const parsed = JSON.parse(readFileSync(cfgPath, "utf8"));
 		if (typeof parsed?.exaApiKey === "string" && parsed.exaApiKey.trim()) {
@@ -34,6 +43,41 @@ function resolveExaApiKey(): string | undefined {
 		// Ignore malformed optional config
 	}
 	return undefined;
+}
+
+function resolveLocalProviderPath(): string | undefined {
+	const envPath = process.env.PI_WEB_SEARCH_PROVIDER?.trim();
+	if (envPath && existsSync(envPath)) return envPath;
+	const localDir = path.join(agentDir(), "local");
+	for (const name of ["web-search-provider.mjs", "web-search-provider.js"]) {
+		const candidate = path.join(localDir, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+let cachedLocalProvider: Promise<SearchProvider | undefined> | undefined;
+
+function loadLocalProvider(): Promise<SearchProvider | undefined> {
+	if (cachedLocalProvider) return cachedLocalProvider;
+	const providerPath = resolveLocalProviderPath();
+	if (!providerPath) return Promise.resolve(undefined);
+	cachedLocalProvider = import(pathToFileURL(providerPath).href)
+		.then((mod) => {
+			const fn = mod?.default ?? mod?.search;
+			return typeof fn === "function" ? (fn as SearchProvider) : undefined;
+		})
+		.catch(() => undefined);
+	return cachedLocalProvider;
+}
+
+function isAuthRequiredError(err: unknown): boolean {
+	if (err instanceof WebError && err.code === "authentication_required") return true;
+	return (
+		typeof err === "object" &&
+		err !== null &&
+		(err as { code?: unknown }).code === "authentication_required"
+	);
 }
 
 function parseExaMcpText(raw: string): Hit[] {
@@ -56,7 +100,7 @@ function parseExaMcpText(raw: string): Hit[] {
 	return hits;
 }
 
-const exaSearchProvider: SearchProvider = async ({ query, limit, domain }, signal) => {
+const exaFallbackSearch: SearchProvider = async ({ query, limit, domain }, signal) => {
 	const effectiveQuery = domain ? `site:${domain} ${query}` : query;
 	const apiKey = resolveExaApiKey();
 
@@ -92,7 +136,7 @@ const exaSearchProvider: SearchProvider = async ({ query, limit, domain }, signa
 		return { results };
 	}
 
-	// Free Exa MCP endpoint (zero-config default)
+	// Free Exa MCP endpoint (zero-config fallback)
 	const res = await fetch(EXA_MCP_URL, {
 		method: "POST",
 		headers: {
@@ -138,6 +182,22 @@ const exaSearchProvider: SearchProvider = async ({ query, limit, domain }, signa
 	return { results: parseExaMcpText(text) };
 };
 
+const searchProvider: SearchProvider = async (request, signal, context) => {
+	const local = await loadLocalProvider();
+	if (local) {
+		try {
+			return await local(request, signal, context);
+		} catch (err) {
+			if (signal.aborted) throw err;
+			if (isAuthRequiredError(err)) {
+				return exaFallbackSearch(request, signal, context);
+			}
+			throw err;
+		}
+	}
+	return exaFallbackSearch(request, signal, context);
+};
+
 export default function piWebExtension(pi: ExtensionAPI) {
-	registerWeb(pi, exaSearchProvider);
+	registerWeb(pi, searchProvider);
 }

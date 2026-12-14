@@ -2,7 +2,13 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type Static } from 'typebox';
 import { createWeb } from './web.ts';
-import { WebError, hints, type Reader, type SearchProvider } from './types.ts';
+import {
+  WebError,
+  hints,
+  type Reader,
+  type SearchProvider,
+  type SearchContext,
+} from './types.ts';
 
 const query = Type.String({ minLength: 1, maxLength: 500 });
 const url = Type.String({ minLength: 1, maxLength: 4096 });
@@ -69,6 +75,12 @@ export function registerWeb(
   reader?: Reader,
 ) {
   const web = createWeb(search, reader);
+  type WebDetails = {
+    type: 'search' | 'open_page';
+    summary: string;
+    durationMs: number;
+    cache: ReturnType<typeof web.stats>;
+  };
   pi.on('session_shutdown', () => {
     web.close();
     closeSearch?.();
@@ -91,7 +103,7 @@ export function registerWeb(
         'Open a public HTTP(S) URL. Returns full text, headings and links. Check .error before treating text as evidence.',
     },
   ] as const) {
-    pi.registerTool({
+    pi.registerTool<typeof spec.parameters, WebDetails>({
       name: spec.name,
       namespace,
       exposure: 'codemode',
@@ -107,7 +119,7 @@ export function registerWeb(
       outputSchema: spec.outputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
       description: spec.description,
-      async execute(_id, input, signal) {
+      async execute(_id, input, signal, _onUpdate, ctx) {
         const started = performance.now();
         const details = (summary: string) => ({
           type: spec.action,
@@ -117,7 +129,10 @@ export function registerWeb(
         });
         let response: Awaited<ReturnType<typeof web.run>>;
         try {
-          response = await web.run({ ...input, type: spec.action }, signal);
+          response = await web.run({ ...input, type: spec.action }, signal, {
+            getApiKey: async (provider) =>
+              ctx?.modelRegistry ? ctx.modelRegistry.getApiKeyForProvider(provider) : undefined,
+          });
         } catch (e) {
           // Invalid input and caller cancellation reject. Operational failures are data.
           if (signal?.aborted) throw e;
@@ -165,7 +180,9 @@ export function registerWeb(
       renderResult(result, { expanded, isPartial }, theme, ctx) {
         const block = result.content[0];
         const preview = block?.type === 'text' ? block.text : '';
-        const summary = result.details?.summary ?? (isPartial ? 'Loading…' : '');
+        const summary =
+          result.details?.summary ??
+          (isPartial ? 'Loading…' : '');
         const line = ctx.isError
           ? theme.fg('error', preview)
           : theme.fg('muted', summary) + (expanded ? '\n' + preview : '');
