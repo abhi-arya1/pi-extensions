@@ -34,6 +34,17 @@ for ext in "$REPO_DIR"/extensions/*.ts; do
   echo "  ext:   $name -> $ext"
 done
 
+# 1b. Install pi-web runtime deps if needed (prefer bun, fallback to npm)
+if [[ -f "$REPO_DIR/lib/pi-web/package.json" && ! -d "$REPO_DIR/lib/pi-web/node_modules" ]]; then
+  if command -v bun >/dev/null 2>&1; then
+    run bash -c "cd '$REPO_DIR/lib/pi-web' && bun install --production --no-save --silent"
+    echo "  deps:  installed lib/pi-web/node_modules (bun)"
+  else
+    run bash -c "cd '$REPO_DIR/lib/pi-web' && npm ci --legacy-peer-deps --omit=dev --no-audit --no-fund --silent"
+    echo "  deps:  installed lib/pi-web/node_modules (npm)"
+  fi
+fi
+
 # 2. Symlink themes
 for theme in "$REPO_DIR"/themes/*.json; do
   name="$(basename "$theme")"
@@ -57,7 +68,8 @@ fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] merge $REPO_DIR/config/settings.json -> $PI_DIR/settings.json"
 else
-  node -e '
+  JS_BIN="$(command -v bun || command -v node)"
+  "$JS_BIN" -e '
     const fs = require("fs");
     const tplPath = process.argv[1];
     const dstPath = process.argv[2];
@@ -75,7 +87,7 @@ else
     delete merged.extensions;
     fs.writeFileSync(dstPath, JSON.stringify(merged, null, 2) + "\n");
   ' "$REPO_DIR/config/settings.json" "$PI_DIR/settings.json"
-  echo "  cfg:   merged settings.json"
+  echo "  cfg:   merged settings.json ($(basename "$JS_BIN"))"
 fi
 
 # 4. Copy mcp.json and models.json if missing (or update via --force-config in future)

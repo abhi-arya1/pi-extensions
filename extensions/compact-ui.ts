@@ -5,6 +5,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { formatBytes, formatCostUsd, oneLine as sharedOneLine } from "../lib/format.ts";
+import { type CallGroups, type Change, changeFor, changeLines, registerPolish } from "../lib/polish.ts";
 import { formatDurationPrecise } from "../lib/time.ts";
 
 type ToolRenderer = ToolRenderers;
@@ -43,6 +44,7 @@ class SingleLineList implements Component {
 }
 
 type NestedCall = {
+	id?: string;
 	name: string;
 	args?: string;
 	status: "running" | "ok" | "error" | "cancelled";
@@ -305,21 +307,32 @@ function formatNestedCallLine(
 	return line;
 }
 
-function formatNestedCalls(calls: NestedCall[], theme: any, live: boolean): string[] {
+function nestedChange(call: NestedCall, changes: Map<string, Change>): Change | undefined {
+	if (call.status !== "ok" || (call.name !== "edit" && call.name !== "write")) return;
+	return call.id ? changes.get(call.id) : undefined;
+}
+
+function formatNestedCalls(
+	calls: NestedCall[],
+	theme: any,
+	live: boolean,
+	changes?: Map<string, Change>,
+): string[] {
 	const lines: string[] = [];
 	let i = 0;
 	while (i < calls.length) {
 		const cur = calls[i];
 		const exec = formatExecutorCall(cur, theme, live);
+		const curChange = changes ? nestedChange(cur, changes) : undefined;
 		const key = `${cur.status}|${exec ? `${exec.label}|${exec.detail}` : `${cur.name}|${formatNestedArgs(cur.name, cur.args, live ? 96 : 84)}`}`;
 		let j = i + 1;
 		let totalDur = cur.durationMs ?? 0;
 		let hasDur = cur.durationMs !== undefined;
-		// Only collapse consecutive identical finished ok calls (never collapse running or error calls)
-		if (cur.status === "ok") {
+		// Only collapse consecutive identical finished ok calls (never collapse running, error, or diff-bearing calls)
+		if (cur.status === "ok" && !curChange) {
 			while (j < calls.length) {
 				const next = calls[j];
-				if (next.status !== "ok") break;
+				if (next.status !== "ok" || (changes && nestedChange(next, changes))) break;
 				const nextExec = formatExecutorCall(next, theme, live);
 				const nextKey = `${next.status}|${nextExec ? `${nextExec.label}|${nextExec.detail}` : `${next.name}|${formatNestedArgs(next.name, next.args, live ? 96 : 84)}`}`;
 				if (nextKey !== key) break;
@@ -332,6 +345,9 @@ function formatNestedCalls(calls: NestedCall[], theme: any, live: boolean): stri
 		}
 		const count = j - i;
 		lines.push(formatNestedCallLine(cur, theme, live, count, count > 1 && hasDur ? totalDur : undefined));
+		if (curChange) {
+			lines.push(...changeLines(curChange, theme, false));
+		}
 		i = j;
 	}
 	return lines;
@@ -382,7 +398,7 @@ function renderExpandedFallbackResult(
 	return wrapExpanded(new Text(body, 0, 0), theme, Boolean(context.isError), isPending);
 }
 
-function buildCodemodeRenderer(fallback: ToolRenderer | undefined): ToolRenderer {
+function buildCodemodeRenderer(fallback: ToolRenderer | undefined, changes: Map<string, Change>): ToolRenderer {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -420,8 +436,17 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined): ToolRenderer
 		},
 
 		renderResult(result: any, options: ToolRenderResultOptions, theme: any, context: ToolResultRendererContext) {
+			const calls: NestedCall[] = Array.isArray(result?.details?.calls) ? result.details.calls : [];
 			if (options.expanded) {
-				return renderExpandedFallbackResult(result, options, theme, context, fallback);
+				const box = renderExpandedFallbackResult(result, options, theme, context, fallback);
+				for (const call of calls) {
+					const change = nestedChange(call, changes);
+					if (change) {
+						const lines = [formatNestedCallLine(call, theme, false), ...changeLines(change, theme, true)];
+						box.addChild(new Text(lines.join("\n"), 0, 0));
+					}
+				}
+				return box;
 			}
 			const component =
 				context.lastComponent instanceof Container && !(context.lastComponent instanceof Box)
@@ -429,7 +454,6 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined): ToolRenderer
 					: new Container();
 			component.clear();
 
-			const calls: NestedCall[] = Array.isArray(result?.details?.calls) ? result.details.calls : [];
 			if (context.state && calls.length > 0) {
 				context.state.hasNestedCalls = true;
 			}
@@ -439,14 +463,14 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined): ToolRenderer
 
 			if (options.isPartial) {
 				if (calls.length > 0) {
-					const lines = formatNestedCalls(calls, theme, true).flatMap((l) => l.split("\n"));
+					const lines = formatNestedCalls(calls, theme, true, changes).flatMap((l) => l.split("\n"));
 					component.addChild(new SingleLineList(lines, ell));
 				}
 				return component;
 			}
 
 			if (calls.length > 0) {
-				const lines = formatNestedCalls(calls, theme, false).flatMap((l) => l.split("\n"));
+				const lines = formatNestedCalls(calls, theme, false, changes).flatMap((l) => l.split("\n"));
 				if (context.isError && output) {
 					for (const l of outLines.slice(-3)) {
 						lines.push(`    ${theme.fg("error", oneLine(l, 120))}`);
@@ -761,7 +785,83 @@ function previewThinking(markdown: string, isStreaming: boolean, availableWidth?
 	return `· ${trimWordEnd(cleaned, max)}…`;
 }
 
+function buildGroupedRenderer(
+	name: string,
+	renderer: ToolRenderer,
+	groups: CallGroups,
+	changes: Map<string, Change>,
+): ToolRenderer {
+	return {
+		...renderer,
+		renderResult(result: any, options, theme, context) {
+			const id = (context as any).toolCallId as string | undefined;
+			if (id) groups.set(id);
+			const component = renderer.renderResult!(result, options, theme, context);
+			if (options.isPartial || context.isError) return component;
+			if (options.expanded && name !== "write") return component;
+
+			// Inline diff preview for edit & write
+			if (name === "edit" || name === "write") {
+				const change = (id ? changes.get(id) : undefined) ?? changeFor(name, context.args, result?.details);
+				if (!change || (options.expanded && change.label)) return component;
+				const box = new Container();
+				box.addChild(component);
+				const lines = changeLines(change, theme, options.expanded);
+				box.addChild(options.expanded ? new Text(lines.join("\n"), 0, 0) : new SingleLineList(lines, theme.fg("dim", "…")));
+				return box;
+			}
+
+			if (!id || name === "ask_questions" || name === "statusbar" || name === "goal") return component;
+			if (result?.content?.some((block: any) => block?.type !== "text")) return component;
+
+			let key = name;
+			let count = 1;
+			let summary = summarizeArgs(name, context.args);
+			if (name === "codemode") {
+				const calls: NestedCall[] = result?.details?.calls ?? [];
+				const canGroup =
+					calls.length > 0 &&
+					calls.every(
+						(c) =>
+							c.status === "ok" &&
+							c.name === calls[0].name &&
+							c.name !== "edit" &&
+							c.name !== "write" &&
+							!c.cost,
+					);
+				if (!canGroup) return component;
+				key = calls[0].name;
+				count = calls.length;
+				summary = formatNestedArgs(key, calls[0].args, 64);
+			}
+
+			groups.set(id, { key, summary, count });
+			const ell = theme.fg("dim", "…");
+			return {
+				invalidate: () => component.invalidate(),
+				render(width: number) {
+					const run = groups.run(id);
+					if (!run || run.length === 1) return component.render(width);
+					if (run.length === 0) return [];
+					const total = run.reduce((sum, r) => sum + r.count, 0);
+					const summaries = run
+						.map((r) => r.summary)
+						.filter(Boolean)
+						.slice(0, 4)
+						.join(" · ");
+					const line =
+						`  ${theme.fg("success", "✓")} ${theme.fg("toolTitle", key)} ${theme.fg("accent", `×${total}`)}` +
+						(summaries ? ` ${theme.fg("muted", summaries)}` : "");
+					return [truncateToWidth(line, Math.max(1, width), ell)];
+				},
+			};
+		},
+	};
+}
+
 export default function compactUiExtension(pi: ExtensionAPI) {
+	const { groups, changes } = registerPolish(pi);
+
 	// 1. Truncated preview of all thoughts (live tail while streaming, compact summary when done).
 	// Ctrl+T still toggles full hide/show if desired.
 	const applyThinkingLabel = (ctx: { hasUI: boolean; ui: { setHiddenThinkingLabel: (label?: string) => void } }) => {
@@ -781,16 +881,20 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		return markdown;
 	});
 
-	// 2. Open while running, auto-close on completion for all tools (ctrl+o / click / /tools still expands).
+	// 2. Open while running, auto-close on completion for all tools (ctrl+o / click / /tools-ui still expands).
+	// Edit/write get inline diff previews; adjacent identical tool calls group cleanly into ×N rows.
 	pi.registerToolRenderer((toolName, next) => {
 		const fallback = next();
-		if (toolName === "codemode") return buildCodemodeRenderer(fallback);
-		if (toolName === "ask_questions") return buildAskQuestionsRenderer(fallback);
 		if (toolName === "tla_check" || toolName === "tla_conform") return fallback;
-		if (toolName === "cmd") {
-			return buildCmdToolRenderer(toolName, fallback);
-		}
-		return buildGenericCompactRenderer(toolName, fallback);
+		const base =
+			toolName === "codemode"
+				? buildCodemodeRenderer(fallback, changes)
+				: toolName === "ask_questions"
+					? buildAskQuestionsRenderer(fallback)
+					: toolName === "cmd"
+						? buildCmdToolRenderer(toolName, fallback)
+						: buildGenericCompactRenderer(toolName, fallback);
+		return buildGroupedRenderer(toolName, base, groups, changes);
 	});
 
 	// 3. /clear alias for /new (start a fresh session).
@@ -807,8 +911,8 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// 4. /tools slash command alternative for Ctrl+O (toggle expanded tool outputs — mobile-friendly).
-	pi.registerCommand("tools", {
+	// 4. /tools-ui slash command alternative for Ctrl+O (toggle expanded tool outputs — mobile-friendly).
+	pi.registerCommand("tools-ui", {
 		description: "Toggle expanded tool outputs (Ctrl+O alternative; optional: on|off)",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) return;

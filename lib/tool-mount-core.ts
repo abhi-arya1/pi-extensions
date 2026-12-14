@@ -27,6 +27,8 @@ export const CORE_TOOL_NAMES = new Set<string>([
 	"write",
 	"bash",
 	"codemode",
+	"web__open",
+	"web__search",
 	"zoom",
 	"search",
 	"date",
@@ -214,6 +216,24 @@ export function formatBundleInventory(
 		lines.push(`- other: ${other.join(", ")}`);
 	}
 	return lines.join("\n");
+}
+
+/**
+ * Condense verbose built-in codemode tool declarations (`read`, `bash`, `edit`, `write`)
+ * into single-line signatures so every turn avoids paying ~500+ tokens of boilerplate.
+ */
+const CONCISE_CODEMODE_SIGNATURES: Record<string, string> = {
+	read: "read({path, offset?, limit?}) → text or image; offset is a 1-based line number",
+	bash: "bash({command, timeout?, background?, wakeOnExit?}) → text; preserve regex backslashes: String.raw`rg \"a\\s+b\"`",
+	edit: "edit({path, edits:[{oldText,newText}]}) → text; exact unique non-overlapping matches",
+	write: "write({path, content}) → text; creates or overwrites",
+};
+
+export function condenseCodemodeSection(section: string): string {
+	return section.replace(
+		/^### `(read|bash|edit|write)`\n(?:(?!^### )[\s\S])*?^codemode tool declaration:\n```ts\n[\s\S]*?^```$/gm,
+		(_, name: string) => `tools.${CONCISE_CODEMODE_SIGNATURES[name]}`,
+	);
 }
 
 /**

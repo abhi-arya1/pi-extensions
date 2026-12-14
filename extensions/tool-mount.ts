@@ -21,6 +21,7 @@ import { Type } from "@sinclair/typebox";
 import {
 	applyToolMountMutation,
 	computeSlimToolSet,
+	condenseCodemodeSection,
 	DEFAULT_TOOL_BUNDLES,
 	formatBundleInventory,
 	searchSkills,
@@ -78,6 +79,41 @@ export default function toolMountExtension(pi: ExtensionAPI) {
 				`Call mount_tools({ skill_query: "<topic>" }) to find relevant skills and their SKILL.md paths, then read them.`;
 		}
 		updateStatusBadge(ctx);
+	});
+
+	// Condense verbose built-in codemode declarations (read/bash/edit/write) into 1-line signatures.
+	pi.on("context_with_system", ({ messages }) => {
+		let changed = false;
+		const next = messages.map((m) => {
+			if (m.role !== "system" || !m.sections?.codemode) return m;
+			const codemode = condenseCodemodeSection(m.sections.codemode);
+			if (codemode === m.sections.codemode) return m;
+			changed = true;
+			return { ...m, sections: { ...m.sections, codemode } };
+		});
+		return changed ? { messages: next } : undefined;
+	});
+
+	// Session basics: OSC52 clipboard inside Rex TUI + NUL-byte bash guard.
+	pi.on("session_start", (_event, ctx) => {
+		if (
+			ctx.mode === "tui" &&
+			process.platform === "linux" &&
+			(process.env.TERM_PROGRAM === "rex" || process.env.TERM === "xterm-rex")
+		) {
+			process.env.PI_CLIPBOARD_OSC52 ??= "1";
+		}
+	});
+
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "bash") return;
+		if (typeof event.input.command === "string" && event.input.command.includes("\0")) {
+			return {
+				block: true,
+				reason:
+					"Bash command contains a NUL byte. Use String.raw for literal backslashes or tools.write for source files.",
+			};
+		}
 	});
 
 	pi.registerTool({

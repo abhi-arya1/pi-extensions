@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
 	applyToolMountMutation,
 	computeSlimToolSet,
+	condenseCodemodeSection,
 	formatBundleInventory,
 	resolveToolsToMount,
 	searchSkills,
@@ -88,5 +89,27 @@ describe("tool-mount-core", () => {
 		const hits = searchSkills(skills, "tla everystate");
 		assert.strictEqual(hits.length, 1);
 		assert.strictEqual(hits[0].name, "formal-verification");
+	});
+
+	it("condenses verbose built-in codemode tool declarations", () => {
+		const sample = [
+			"### `read`",
+			"Read a file.",
+			"codemode tool declaration:",
+			"```ts",
+			"declare function read(args: { path: string }): Promise<string>;",
+			"```",
+			"",
+			"### `bash`",
+			"Run bash.",
+			"codemode tool declaration:",
+			"```ts",
+			"declare function bash(args: { command: string }): Promise<string>;",
+			"```",
+		].join("\n");
+		const out = condenseCodemodeSection(sample);
+		assert.match(out, /^tools\.read\(\{path, offset\?, limit\?\}\)/m);
+		assert.match(out, /^tools\.bash\(\{command, timeout\?, background\?, wakeOnExit\?\}\)/m);
+		assert.ok(!out.includes("declare function read"));
 	});
 });

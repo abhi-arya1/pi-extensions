@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Portable Pi coding agent environment: extensions, themes, config, and bootstrap script.",
+  "scripts": {
+    "test": "bun test lib/*.test.ts"
+  },
   "keywords": [
     "pi-package"
   ],
@@ -29,7 +32,8 @@
       "./extensions/tool-mount.ts",
       "./extensions/probe.ts",
       "./extensions/statusbar.ts",
-      "./extensions/goal.ts"
+      "./extensions/goal.ts",
+      "./extensions/pi-web.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
