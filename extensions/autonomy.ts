@@ -352,6 +352,8 @@ export default function (pi: ExtensionAPI) {
 			}
 			return;
 		}
+		// Claim synchronously so producers know an arbiter owns delivery (no standalone fallback)
+		sig.handled = true;
 		enqueueWake({
 			source: sig.source === "automation" ? "automation" : "cmd",
 			id: sig.id,

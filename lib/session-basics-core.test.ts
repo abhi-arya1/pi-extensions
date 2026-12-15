@@ -54,4 +54,35 @@ describe("session-basics-core", () => {
 		assert.ok(out.includes("tools.spawn({tasks:[{task, cwd?, model?, thinking?}]})"));
 		assert.ok(out.includes("### `custom_tool`"));
 	});
+
+	it("only advertises bash background/wakeOnExit when actually declared, and reflects structured output", () => {
+		const nativeBashSection = [
+			"### `bash`",
+			"Execute bash.",
+			"",
+			"codemode tool declaration:",
+			"```ts",
+			"function bash(args: { command: string; timeout?: number }): Promise<{ output: string; truncated: boolean; exit_code: number; wall_time_seconds: number }>;",
+			"```",
+		].join("\n");
+		const nativeOut = condenseCodemodeSection(nativeBashSection);
+		assert.ok(!nativeOut.includes("background"), "standalone session-basics must not advertise nonexistent background param");
+		assert.ok(!nativeOut.includes("wakeOnExit"), "standalone session-basics must not advertise nonexistent wakeOnExit param");
+		assert.ok(nativeOut.includes("exit_code"), "native bash signature must advertise structured exit_code return");
+
+		const bashPlusSection = [
+			"### `bash`",
+			"Execute bash with background support.",
+			"",
+			"codemode tool declaration:",
+			"```ts",
+			"function bash(args: { command: string; timeout?: number; background?: boolean; wakeOnExit?: boolean }): Promise<{ output: string; truncated: boolean; exit_code?: number; wall_time_seconds: number; backgrounded?: boolean; job_id?: string }>;",
+			"```",
+		].join("\n");
+		const plusOut = condenseCodemodeSection(bashPlusSection);
+		assert.ok(plusOut.includes("background?"));
+		assert.ok(plusOut.includes("wakeOnExit?"));
+		assert.ok(plusOut.includes("exit_code?"));
+		assert.ok(plusOut.includes("job_id?"));
+	});
 });

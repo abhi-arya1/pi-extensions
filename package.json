@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Portable Pi coding agent environment: extensions, themes, config, and bootstrap script.",
   "scripts": {
     "test": "bash scripts/check.sh --tests-only",

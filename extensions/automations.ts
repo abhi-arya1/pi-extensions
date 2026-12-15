@@ -40,6 +40,7 @@ import type { CustomEntry, ExtensionAPI, ExtensionContext, FileEntry } from "@ea
 import { Type } from "typebox";
 import {
 	AUTONOMY_EVENTS,
+	emitOrDeliverWake,
 	type QueryActivePayload,
 	type WakeSignal,
 } from "../lib/autonomy-signals.ts";
@@ -358,12 +359,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 				...meta,
 			},
 		};
-		try {
-			pi.events.emit(AUTONOMY_EVENTS.WAKE, signal);
-			return true;
-		} catch {
-			return false;
-		}
+		return emitOrDeliverWake(pi, signal, latestCtx);
 	}
 
 	function stopEventRuntime(id: string) {

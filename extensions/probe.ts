@@ -18,7 +18,11 @@
  */
 
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import {
+	createCodemodeExtension,
+	type ExtensionAPI,
+	type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
 import {
 	buildProbePrefixMessages,
 	extractAssistantText,
@@ -43,8 +47,33 @@ export default function probeExtension(pi: ExtensionAPI) {
 	let lastParentWireTools: any[] | undefined;
 	let lastParentPayloadSessionId: string | undefined;
 	let lastParentPayloadCascadeId: string | undefined;
+	let lastParentPayloadModelUid: string | undefined;
 	let lastParentPayloadMessages: any[] | undefined;
 	let activeDepth = 0;
+	let innerCodemodeTool: { execute: Function } | undefined;
+
+	function getInnerCodemodeTool(): { execute: Function } | undefined {
+		if (innerCodemodeTool) return innerCodemodeTool;
+		try {
+			let captured: { execute: Function } | undefined;
+			createCodemodeExtension()({
+				getSettings: () => pi.getSettings(),
+				registerTool: (def: any) => {
+					if (def?.name === "codemode" && typeof def.execute === "function") {
+						captured = def;
+					}
+				},
+				on: () => {},
+				appendEntry: () => {}, // Keep probe codemode store writes ephemeral (never mutate parent session)
+				getPendingNamespaces: () => pi.getPendingNamespaces?.() ?? [],
+				getAllTools: () => pi.getAllTools(),
+			} as any);
+			innerCodemodeTool = captured;
+		} catch {
+			innerCodemodeTool = undefined;
+		}
+		return innerCodemodeTool;
+	}
 
 	pi.on("session_start", () => {
 		lastParentMessages = [];
@@ -54,6 +83,7 @@ export default function probeExtension(pi: ExtensionAPI) {
 		lastParentWireTools = undefined;
 		lastParentPayloadSessionId = undefined;
 		lastParentPayloadCascadeId = undefined;
+		lastParentPayloadModelUid = undefined;
 		lastParentPayloadMessages = undefined;
 		activeDepth = 0;
 	});
@@ -76,6 +106,7 @@ export default function probeExtension(pi: ExtensionAPI) {
 		if (p && typeof p === "object") {
 			if (typeof p.sessionId === "string") lastParentPayloadSessionId = p.sessionId;
 			if (typeof p.cascadeId === "string") lastParentPayloadCascadeId = p.cascadeId;
+			if (typeof p.modelUid === "string") lastParentPayloadModelUid = p.modelUid;
 			if (Array.isArray(p.tools)) {
 				lastParentWireTools = p.tools;
 			}
@@ -204,15 +235,30 @@ export default function probeExtension(pi: ExtensionAPI) {
 				elapsedMs: 0,
 			};
 
+			const parentReasoning = (() => {
+				try {
+					const lvl = pi.getThinkingLevel?.();
+					return lvl && lvl !== "off" ? lvl : undefined;
+				} catch {
+					return undefined;
+				}
+			})();
+
 			const buildPayloadPatcher = () => (payload: any) => {
 				if (payload && typeof payload === "object") {
 					if (lastParentPayloadSessionId) payload.sessionId = lastParentPayloadSessionId;
 					if (lastParentPayloadCascadeId) payload.cascadeId = lastParentPayloadCascadeId;
+					if (lastParentPayloadModelUid) payload.modelUid = lastParentPayloadModelUid;
 					if (wirePrefix && Array.isArray(payload.messages)) {
 						const tail = payload.messages.filter(
 							(m: any) => !(m?.role === "system" && (!m.content || m.content === "")),
 						);
-						payload.messages = [...wirePrefix, ...tail];
+						const lastRole = wirePrefix[wirePrefix.length - 1]?.role;
+						const needsBridge =
+							(lastRole === "user" || lastRole === "tool") && tail[0]?.role === "user";
+						payload.messages = needsBridge
+							? [...wirePrefix, { role: "assistant", content: "Starting probe." }, ...tail]
+							: [...wirePrefix, ...tail];
 					}
 				}
 				return payload;
@@ -242,6 +288,7 @@ export default function probeExtension(pi: ExtensionAPI) {
 						{
 							signal,
 							sessionId: parentSessionId,
+							...(parentReasoning ? { reasoning: parentReasoning } : {}),
 							onPayload: buildPayloadPatcher(),
 						} as any,
 					);
@@ -285,7 +332,42 @@ export default function probeExtension(pi: ExtensionAPI) {
 							branchOnlyMessages.push(blockedRes);
 							continue;
 						}
-						const outcome = await ctx.executeTool(call.name, call.arguments, { signal });
+						let outcome: { result: { content: any; details?: any }; isError?: boolean };
+						if (call.name === "codemode") {
+							const cmTool = getInnerCodemodeTool();
+							if (!cmTool) {
+								outcome = {
+									result: { content: [{ type: "text", text: "codemode unavailable inside probe" }] },
+									isError: true,
+								};
+							} else {
+								const probeCtx: ExtensionToolContext = {
+									...ctx,
+									tools: ctx.tools.filter((t) => !PROBE_BLOCKED_TOOLS.has(t.name)),
+									executeTool: async (nestedName, nestedArgs, opts) => {
+										if (PROBE_BLOCKED_TOOLS.has(nestedName)) {
+											return {
+												toolCall: { type: "toolCall", id: call.id, name: nestedName, arguments: nestedArgs as any },
+												result: { content: [{ type: "text", text: `Tool ${nestedName} is not available inside probe.` }], details: {} },
+												isError: true,
+											};
+										}
+										return ctx.executeTool(nestedName, nestedArgs, opts);
+									},
+								};
+								try {
+									const res = await cmTool.execute(call.id, call.arguments, signal, undefined, probeCtx);
+									outcome = { result: res, isError: Boolean(res?.isError) };
+								} catch (cmErr: any) {
+									outcome = {
+										result: { content: [{ type: "text", text: `codemode error: ${cmErr?.message ?? String(cmErr)}` }] },
+										isError: true,
+									};
+								}
+							}
+						} else {
+							outcome = await ctx.executeTool(call.name, call.arguments, { signal });
+						}
 						const toolRes = {
 							role: "toolResult",
 							toolCallId: call.id,
@@ -322,6 +404,7 @@ export default function probeExtension(pi: ExtensionAPI) {
 							{
 								signal,
 								sessionId: parentSessionId,
+								...(parentReasoning ? { reasoning: parentReasoning } : {}),
 								onPayload: buildPayloadPatcher(),
 							} as any,
 						);

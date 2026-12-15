@@ -14,6 +14,7 @@ import { Type } from "typebox";
 import { matchesKey } from "@earendil-works/pi-tui";
 import {
 	AUTONOMY_EVENTS,
+	emitOrDeliverWake,
 	type ActiveWorkItem,
 	type QueryActivePayload,
 	type WakeSignal,
@@ -547,11 +548,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 				logPath: job.logPath,
 			},
 		};
-		try {
-			pi.events.emit(AUTONOMY_EVENTS.WAKE, wake);
-		} catch {
-			// Extension runtime became stale after session replacement or reload
-		}
+		emitOrDeliverWake(pi, wake, latestCtx);
 	}
 
 	function startDetachedCommand(command: string, cwd: string, wakeOnExit = true): BgJob {
@@ -637,9 +634,23 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 		return job;
 	}
 
-	// Override built-in `bash` tool, keeping Pi's built-in renderer and schema (+ optional `background` flag)
+	// Override built-in `bash` tool, keeping Pi's built-in structured outputSchema, renderer, and schema (+ optional `background` flag)
 	const baseBash = createBashToolDefinition(process.cwd(), {
 		operations: createBackgroundableOps(),
+	});
+
+	const BashOutputSchema = Type.Object({
+		output: Type.String({ description: "Combined stdout and stderr, possibly truncated (or background status message)" }),
+		truncated: Type.Boolean(),
+		full_output_path: Type.Optional(Type.String({ description: "Full output, when truncated" })),
+		full_output_error: Type.Optional(Type.String({ description: "Why the full output could not be saved, when truncated and saving failed" })),
+		exit_code: Type.Optional(Type.Number({ description: "Process exit code (omitted while running in background)" })),
+		wall_time_seconds: Type.Number(),
+		backgrounded: Type.Optional(Type.Boolean({ description: "True when started in or detached to background" })),
+		job_id: Type.Optional(Type.String({ description: "Background job id (e.g. cmd-1) when backgrounded" })),
+		pid: Type.Optional(Type.Number({ description: "Process PID when backgrounded" })),
+		log_path: Type.Optional(Type.String({ description: "Log file path when backgrounded" })),
+		wake_on_exit: Type.Optional(Type.Boolean({ description: "Whether Pi will auto-wake when the background job exits" })),
 	});
 
 	pi.registerTool({
@@ -652,6 +663,9 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			"For long-running commands you don't want to block on (builds, deploys, test suites), pass `background: true` to `bash`. By default `wakeOnExit` is `true`, so Pi will automatically wake you when the command exits — no need to poll or sleep. Set `wakeOnExit: false` for daemons/dev servers that run indefinitely. Use `cmd({ action: 'wait', ids: [...] })` only when you have no parallel work and need the exit result before the next step in the same turn. Use `cmd` (`list` | `zoom` | `kill`) to inspect or stop jobs.",
 		],
 		parameters: BashParamsSchema,
+		outputSchema: BashOutputSchema,
+		...(baseBash.renderCall ? { renderCall: baseBash.renderCall } : {}),
+		...(baseBash.renderResult ? { renderResult: baseBash.renderResult } : {}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			latestCtx = ctx;
 			if (params.background) {
@@ -669,6 +683,16 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 				].join("\n");
 				return {
 					content: [{ type: "text", text }],
+					structuredContent: {
+						output: text,
+						truncated: false,
+						wall_time_seconds: 0,
+						backgrounded: true,
+						job_id: job.id,
+						pid: job.pid,
+						log_path: job.logPath,
+						wake_on_exit: wakeOnExit,
+					},
 					details: {
 						backgrounded: true,
 						jobId: job.id,
@@ -693,7 +717,8 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 					const job = jobs.get(id);
 					if (job) {
 						const preview = readLogSlice(job.logPath, { tailBytes: PREVIEW_MAX_CHARS });
-						const elapsed = formatDuration(Date.now() - job.startedAt);
+						const elapsedMs = Date.now() - job.startedAt;
+						const elapsed = formatDuration(elapsedMs);
 						const header = [
 							`[Running in background as ${job.id} (pid ${job.pid}) after ${elapsed}]`,
 							`Command: ${job.command}`,
@@ -704,8 +729,19 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 							preview.totalBytes > 0
 								? `\n\n--- Output so far ---\n${preview.text}`
 								: "";
+						const fullText = `${header}${body}`;
 						return {
-							content: [{ type: "text", text: `${header}${body}` }],
+							content: [{ type: "text", text: fullText }],
+							structuredContent: {
+								output: fullText,
+								truncated: preview.totalBytes > PREVIEW_MAX_CHARS,
+								wall_time_seconds: Math.round(elapsedMs / 100) / 10,
+								backgrounded: true,
+								job_id: job.id,
+								pid: job.pid,
+								log_path: job.logPath,
+								wake_on_exit: job.wakeOnExit,
+							},
 							details: {
 								backgrounded: true,
 								jobId: job.id,
