@@ -1,6 +1,7 @@
 {
   "defaultProvider": "devin",
   "defaultModel": "gemini-4-neon",
+  "defaultThinkingLevel": "high",
   "packages": [
     "npm:pi-web-access",
     "git:github.com/zhuasy/pi-better-devin-auth",
