@@ -31,7 +31,7 @@
 import crypto from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	BLOCKED_MIN_CONSECUTIVE_TURNS,
 	buildGoalContinuationPrompt,
@@ -379,6 +379,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "goal",
 		label: "Goal",
+		exposure: "codemode",
 		description:
 			"Manage the persistent /goal loop: action='get' inspects current objective, verifyCmd, and live time/cost/context/token budgets; action='create' starts a persistent /goal ONLY when the user explicitly requests one (never infer); action='update' sets/clears verifyCmd, adjusts budgets, or transitions status ('complete' after full verification, 'blocked' after 3 consecutive turns on the same blocker, or 'paused' if explicitly requested).",
 		parameters: GoalParams,

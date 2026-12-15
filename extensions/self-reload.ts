@@ -31,7 +31,7 @@
 
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	RESUME_ENTRY_TYPE,
 	createResumeScheduler,
@@ -239,6 +239,7 @@ export default function selfReloadExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "pi_reload",
 		label: "Reload Pi Session",
+		exposure: "codemode",
 		description:
 			"Schedule an automatic `/reload` of the current Pi session as soon as this turn finishes. " +
 			"Use after creating or editing Pi extensions, skills, themes, or APPEND_SYSTEM.md so new tools " +

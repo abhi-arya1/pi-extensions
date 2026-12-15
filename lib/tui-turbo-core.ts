@@ -783,6 +783,18 @@ function patchTuiMainScreen(): void {
 		return origRestoreRenderState.call(this, state);
 	};
 
+	// Pi 1.10+ already implements native pure-row prefix reuse inside `prepareFrame`
+	// and tracks `kittyRows` directly — overriding `doRender` with a fake `render()` return
+	// breaks `prepareFrame`. Skip the legacy doRender wrapper when `prepareFrame` exists.
+	if (typeof proto.prepareFrame === "function") {
+		proto[PATCH_SYMBOL] = true;
+		stats.patchedTargets.push("TuiMainScreen(native-prepareFrame)");
+		restorers.push(() => {
+			delete proto[PATCH_SYMBOL];
+		});
+		return;
+	}
+
 	// Fast-path collectKittyImageIds: skip parseKittyImageHeader unless line contains ESC_G.
 	if (typeof origCollect === "function") {
 		proto.collectKittyImageIds = function (this: any, lines: string[]): Set<number> {

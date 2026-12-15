@@ -17,7 +17,7 @@
     "+codemode"
   ],
   "codemode": {
-    "mode": "on"
+    "mode": "only"
   },
   "compaction": {
     "enabled": true,

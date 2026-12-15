@@ -37,7 +37,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { CustomEntry, ExtensionAPI, ExtensionContext, FileEntry } from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	AUTONOMY_EVENTS,
 	type QueryActivePayload,
@@ -886,6 +886,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "automation",
 		label: "Automation",
+		exposure: "codemode",
 		description:
 			"Manage zero-token background automations (schedule: every/at/cron, or local HTTP webhook; task: codemode JS, shell check, or prompt; scope: 'session' or 'global'). Operations: op='create' | 'list' | 'toggle' (pause/resume/run_now) | 'delete'.",
 		parameters: Type.Object({

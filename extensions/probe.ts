@@ -17,7 +17,7 @@
  *   - The parent resumes with its own KV cache completely intact.
  */
 
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import {
 	buildProbePrefixMessages,
@@ -105,6 +105,7 @@ export default function probeExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "probe",
 		label: "Probe",
+		exposure: "codemode",
 		description:
 			"Run a noisy investigation (scanning large logs, searching across many files, testing hypotheses) in a KV-cached side branch that inherits this conversation's exact prefix. Only the concise final finding returns to the main transcript — the parent's prefix cache is never invalidated.",
 		promptSnippet:

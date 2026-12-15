@@ -4,8 +4,11 @@ import type {
 	ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { activityLabel } from "../lib/activity-label.ts";
 import { formatBytes, formatCostUsd, oneLine as sharedOneLine } from "../lib/format.ts";
+import { registerLatency } from "../lib/latency.ts";
 import { type CallGroups, type Change, changeFor, changeLines, registerPolish } from "../lib/polish.ts";
+import { registerPostmortem } from "../lib/postmortem.ts";
 import { formatDurationPrecise } from "../lib/time.ts";
 
 type ToolRenderer = ToolRenderers;
@@ -398,7 +401,12 @@ function renderExpandedFallbackResult(
 	return wrapExpanded(new Text(body, 0, 0), theme, Boolean(context.isError), isPending);
 }
 
-function buildCodemodeRenderer(fallback: ToolRenderer | undefined, changes: Map<string, Change>): ToolRenderer {
+function buildCodemodeRenderer(
+	fallback: ToolRenderer | undefined,
+	changes: Map<string, Change>,
+	summaries: ReturnType<typeof registerPostmortem>,
+	latency: ReturnType<typeof registerLatency>,
+): ToolRenderer {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -416,23 +424,26 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined, changes: Map<
 			// When aborted mid-stream, `argsComplete` can remain false while `isError` is true —
 			// let `renderResult` own the single error line instead of showing a stale ◐ row above it.
 			if (!context.isError) {
+				const complete = Boolean(context.argsComplete || context.executionStarted);
+				const label = activityLabel(args, complete);
 				if (!context.argsComplete) {
 					component.addChild(
 						new SingleLineList(
-							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "preparing tools…")}`],
+							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", label ?? "preparing tools…")}`],
 							theme.fg("dim", "…"),
 						),
 					);
 				} else if (context.isPartial && !context.state?.hasNestedCalls) {
 					component.addChild(
 						new SingleLineList(
-							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", "running…")}`],
+							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", label ?? "running…")}`],
 							theme.fg("dim", "…"),
 						),
 					);
 				}
 			}
-			return component;
+			const toolId = context.toolCallId as string | undefined;
+			return toolId ? latency.activity(toolId, component) : component;
 		},
 
 		renderResult(result: any, options: ToolRenderResultOptions, theme: any, context: ToolResultRendererContext) {
@@ -454,44 +465,86 @@ function buildCodemodeRenderer(fallback: ToolRenderer | undefined, changes: Map<
 					: new Container();
 			component.clear();
 
+			const toolId = (context as any).toolCallId as string | undefined;
+			const observe = (c: Component) => (toolId ? latency.activity(toolId, c) : c);
+
 			if (context.state && calls.length > 0) {
 				context.state.hasNestedCalls = true;
 			}
+			const label = activityLabel(context.args);
 			const output = options.isPartial ? "" : extractText(result);
 			const outLines = output ? output.split("\n") : [];
 			const ell = theme.fg("dim", "…");
 
+			// Async postmortem explanation (opt-in via /postmortem) on failed codemode runs
+			if (!options.isPartial && context.isError && toolId) {
+				const pending = summaries.get(toolId);
+				if (pending && !context.state?.summaryRequested) {
+					if (context.state) context.state.summaryRequested = true;
+					void pending.then((summary) => {
+						if (!summary || !context.state) return;
+						context.state.summary = summary;
+						(context as any).invalidate?.();
+					});
+				}
+			}
+			const pmSummary =
+				!options.isPartial && context.isError && typeof context.state?.summary === "string"
+					? context.state.summary.replace(/^[✗✖]\s*/, "")
+					: undefined;
+
 			if (options.isPartial) {
+				const lines: string[] = [];
+				// Only show the streaming label here once nested calls exist (otherwise renderCall owns the single ◐ row).
 				if (calls.length > 0) {
-					const lines = formatNestedCalls(calls, theme, true, changes).flatMap((l) => l.split("\n"));
+					if (label) {
+						lines.push(`  ${theme.fg("warning", "◐")} ${theme.fg("muted", label)}`);
+					}
+					lines.push(...formatNestedCalls(calls, theme, true, changes).flatMap((l) => l.split("\n")));
+				}
+				if (lines.length > 0) {
 					component.addChild(new SingleLineList(lines, ell));
 				}
-				return component;
+				return observe(component);
 			}
 
 			if (calls.length > 0) {
-				const lines = formatNestedCalls(calls, theme, false, changes).flatMap((l) => l.split("\n"));
-				if (context.isError && output) {
+				const lines: string[] = [];
+				if (label) {
+					const headerIcon = context.isError
+						? theme.fg("error", "✗")
+						: calls.some((c) => c.status === "error")
+							? theme.fg("warning", "!")
+							: calls.some((c) => c.status === "cancelled")
+								? theme.fg("muted", "⊘")
+								: theme.fg("success", "✓");
+					lines.push(`  ${headerIcon} ${theme.fg(context.isError ? "error" : "toolTitle", label)}`);
+				}
+				lines.push(...formatNestedCalls(calls, theme, false, changes).flatMap((l) => l.split("\n")));
+				if (pmSummary) {
+					lines.push(`    ${theme.fg("error", pmSummary)}`);
+				} else if (context.isError && output) {
 					for (const l of outLines.slice(-3)) {
 						lines.push(`    ${theme.fg("error", oneLine(l, 120))}`);
 					}
 				}
 				component.addChild(new SingleLineList(lines, ell));
-				return component;
+				return observe(component);
 			}
 
 			const icon = context.isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+			const titleText = label ?? "codemode";
 			const summary = context.isError
-				? theme.fg("error", oneLine(output || "script failed", 100))
+				? theme.fg("error", pmSummary ?? oneLine(output || "script failed", 100))
 				: outLines.length === 0
 					? theme.fg("dim", "done")
 					: outLines.length === 1
 						? theme.fg("muted", oneLine(outLines[0], 96))
 						: theme.fg("dim", `${outLines.length} lines`);
 			component.addChild(
-				new SingleLineList([`  ${icon} ${theme.fg("toolTitle", "codemode")} ${summary}`], ell),
+				new SingleLineList([`  ${icon} ${theme.fg("toolTitle", titleText)} ${summary}`], ell),
 			);
-			return component;
+			return observe(component);
 		},
 	};
 }
@@ -861,6 +914,8 @@ function buildGroupedRenderer(
 
 export default function compactUiExtension(pi: ExtensionAPI) {
 	const { groups, changes } = registerPolish(pi);
+	const latency = registerLatency(pi);
+	const summaries = registerPostmortem(pi);
 
 	// 1. Truncated preview of all thoughts (live tail while streaming, compact summary when done).
 	// Ctrl+T still toggles full hide/show if desired.
@@ -871,6 +926,9 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => applyThinkingLabel(ctx));
 
 	pi.registerMarkdownTransformer((markdown, info) => {
+		if (info.messageType === "assistant" && !info.messageId && markdown.trim()) {
+			latency.text();
+		}
 		if (info.messageType === "assistant-thinking") {
 			return previewThinking(markdown, info.isStreaming, info.availableWidth);
 		}
@@ -888,13 +946,27 @@ export default function compactUiExtension(pi: ExtensionAPI) {
 		if (toolName === "tla_check" || toolName === "tla_conform") return fallback;
 		const base =
 			toolName === "codemode"
-				? buildCodemodeRenderer(fallback, changes)
+				? buildCodemodeRenderer(fallback, changes, summaries, latency)
 				: toolName === "ask_questions"
 					? buildAskQuestionsRenderer(fallback)
 					: toolName === "cmd"
 						? buildCmdToolRenderer(toolName, fallback)
 						: buildGenericCompactRenderer(toolName, fallback);
-		return buildGroupedRenderer(toolName, base, groups, changes);
+		const wrapped = buildGroupedRenderer(toolName, base, groups, changes);
+		if (toolName === "codemode") return wrapped;
+		return {
+			...wrapped,
+			renderCall(args, theme, context) {
+				const comp = wrapped.renderCall?.(args, theme, context);
+				const id = (context as any).toolCallId as string | undefined;
+				return comp && id ? latency.activity(id, comp) : comp!;
+			},
+			renderResult(result, options, theme, context) {
+				const comp = wrapped.renderResult!(result, options, theme, context);
+				const id = (context as any).toolCallId as string | undefined;
+				return id ? latency.activity(id, comp) : comp;
+			},
+		};
 	});
 
 	// 3. /clear alias for /new (start a fresh session).

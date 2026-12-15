@@ -22,7 +22,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { type Static, Type } from "@sinclair/typebox";
+import { type Static, Type } from "typebox";
 
 const TOOL_NAME = "ask_questions";
 const CUSTOM_OPTION_LABEL = "Write your own answer";
@@ -815,6 +815,7 @@ export default function askQuestionsExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: TOOL_NAME,
 		label: "Ask Questions",
+		exposure: "codemode",
 		description:
 			"Ask the user structured questions in the interactive TUI (supports single/multi-select, pros/cons split pane, and optional comments).",
 		promptSnippet: "Ask structured questions for missing user input.",

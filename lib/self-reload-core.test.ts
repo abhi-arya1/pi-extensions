@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
 import {
 	RESUME_ENTRY_TYPE,
 	createResumeScheduler,
@@ -10,7 +11,7 @@ import {
 describe("self-reload-core", () => {
 	test("findPendingResume returns latest unconsumed fresh marker and ignores consumed/stale ones", () => {
 		const now = 1_000_000;
-		expect(
+		assert.deepEqual(
 			findPendingResume(
 				[
 					{
@@ -21,10 +22,11 @@ describe("self-reload-core", () => {
 				],
 				now,
 			),
-		).toEqual({ reason: "r1", followUp: "go" });
+			{ reason: "r1", followUp: "go" },
+		);
 
 		// Consumed later
-		expect(
+		assert.equal(
 			findPendingResume(
 				[
 					{
@@ -40,10 +42,11 @@ describe("self-reload-core", () => {
 				],
 				now,
 			),
-		).toBeNull();
+			null,
+		);
 
 		// Stale (>120s)
-		expect(
+		assert.equal(
 			findPendingResume(
 				[
 					{
@@ -54,7 +57,8 @@ describe("self-reload-core", () => {
 				],
 				now,
 			),
-		).toBeNull();
+			null,
+		);
 	});
 
 	test("scheduler waits for resources_discover('reload') instead of firing during slow session_start", async () => {
@@ -70,19 +74,19 @@ describe("self-reload-core", () => {
 
 		// Simulate slow downstream session_start hooks (pi-better-devin-auth + pi-optchat openProfile)
 		await new Promise((r) => setTimeout(r, 120));
-		expect(sent.length).toBe(0);
+		assert.equal(sent.length, 0);
 
 		// Startup reason must be ignored
 		scheduler.onResourcesDiscover("startup");
 		await new Promise((r) => setTimeout(r, 40));
-		expect(sent.length).toBe(0);
+		assert.equal(sent.length, 0);
 
 		// Once all session_start hooks finish, Pi emits resources_discover("reload")
 		scheduler.onResourcesDiscover("reload");
 		await new Promise((r) => setTimeout(r, 50));
 
-		expect(sent.length).toBe(1);
-		expect(formatResumeMessage(sent[0])).toBe("[Pi session reloaded: reload cua.ts]\n\nrun benchmark");
+		assert.equal(sent.length, 1);
+		assert.equal(formatResumeMessage(sent[0]), "[Pi session reloaded: reload cua.ts]\n\nrun benchmark");
 		scheduler.cancel();
 	});
 
@@ -100,11 +104,11 @@ describe("self-reload-core", () => {
 		scheduler.arm({ followUp: "resume" });
 		scheduler.onResourcesDiscover("reload");
 		await new Promise((r) => setTimeout(r, 50));
-		expect(sent.length).toBe(0);
+		assert.equal(sent.length, 0);
 
 		idle = true;
 		await new Promise((r) => setTimeout(r, 50));
-		expect(sent.length).toBe(1);
+		assert.equal(sent.length, 1);
 		scheduler.cancel();
 	});
 
@@ -121,6 +125,6 @@ describe("self-reload-core", () => {
 		scheduler.cancel();
 		scheduler.onResourcesDiscover("reload");
 		await new Promise((r) => setTimeout(r, 80));
-		expect(sent.length).toBe(0);
+		assert.equal(sent.length, 0);
 	});
 });

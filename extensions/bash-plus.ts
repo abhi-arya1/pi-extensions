@@ -51,10 +51,17 @@ const MAX_READ_BYTES = 64 * 1024;
 const DEFAULT_WAIT_TIMEOUT_SEC = 180;
 const MAX_WAIT_TIMEOUT_SEC = 600;
 
+const DEFAULT_BASH_TIMEOUT_SEC = 120;
+
+export function defaultBashTimeout(value = process.env.PI_BASH_TIMEOUT_SECONDS): number {
+	const seconds = Number(value);
+	return Number.isFinite(seconds) && seconds > 0 && seconds <= 2147483 ? seconds : DEFAULT_BASH_TIMEOUT_SEC;
+}
+
 const BashParamsSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(
-		Type.Number({ description: "Timeout in seconds (optional, no default timeout)" }),
+		Type.Number({ description: "Timeout in seconds (optional; defaults to PI_BASH_TIMEOUT_SECONDS or 120s for foreground commands)" }),
 	),
 	background: Type.Optional(
 		Type.Boolean({
@@ -672,9 +679,10 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 				};
 			}
 			try {
+				const timeout = params.timeout ?? defaultBashTimeout();
 				return await baseBash.execute(
 					toolCallId,
-					{ command: params.command, timeout: params.timeout },
+					{ command: params.command, timeout },
 					signal,
 					onUpdate,
 					ctx,
@@ -722,6 +730,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "cmd",
 		label: "cmd",
+		exposure: "codemode",
 		description:
 			"Inspect and control background bash commands: action='list' lists all commands; action='zoom' reads/greps a command's log by id; action='wait' blocks until one or more ids exit (mode='any'|'all'); action='kill' sends SIGTERM (or SIGKILL with force=true) to a running id.",
 		parameters: Type.Object({

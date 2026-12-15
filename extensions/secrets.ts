@@ -25,7 +25,7 @@
 import { spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	SecretStore,
 	extractPlaceholderNames,
@@ -580,6 +580,7 @@ export default function secretsExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "secret",
 		label: "secret",
+		exposure: "codemode",
 		description:
 			"Use one-off RAM secrets loaded via `/secret` without exposing values to the model: action='list' lists loaded secret names/TTLs/hosts; action='fetch' performs an HTTP request substituting `{{SECRET_NAME}}` placeholders (enforces host allowlist, manual redirects, redacts responses); action='exec' runs a shell command with named secrets injected as env vars after explicit user confirmation.",
 		parameters: Type.Object({

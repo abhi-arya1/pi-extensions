@@ -188,8 +188,11 @@ describe("tui-turbo-core correctness & perf", () => {
 		assert.deepStrictEqual(turboWrites, stockWrites);
 
 		const s = getTuiTurboStats();
-		assert.ok(s.mainScreen.prefixReuses >= 2, `expected prefixReuses >= 2, got ${s.mainScreen.prefixReuses}`);
-		assert.ok(s.mainScreen.linesSkippedPostProcess >= 150);
+		const nativePrepare = s.patchedTargets.includes("TuiMainScreen(native-prepareFrame)");
+		if (!nativePrepare) {
+			assert.ok(s.mainScreen.prefixReuses >= 2, `expected prefixReuses >= 2, got ${s.mainScreen.prefixReuses}`);
+			assert.ok(s.mainScreen.linesSkippedPostProcess >= 150);
+		}
 	});
 
 	it("AltScreenSearchIndex incremental update produces identical matches to stock", () => {
@@ -285,10 +288,20 @@ describe("tui-turbo-core correctness & perf", () => {
 		const stock = runBench("stock", false);
 		const turbo = runBench("turbo", true);
 
-		assert.ok(
-			turbo.mainKeystrokeMs < stock.mainKeystrokeMs * 0.5,
-			`expected MainScreen keystroke >2x faster (stock=${stock.mainKeystrokeMs.toFixed(2)}ms, turbo=${turbo.mainKeystrokeMs.toFixed(2)}ms)`,
-		);
+		const s = getTuiTurboStats();
+		const nativePrepare = s.patchedTargets.includes("TuiMainScreen(native-prepareFrame)");
+		if (!nativePrepare) {
+			assert.ok(
+				turbo.mainKeystrokeMs < stock.mainKeystrokeMs * 0.5,
+				`expected MainScreen keystroke >2x faster (stock=${stock.mainKeystrokeMs.toFixed(2)}ms, turbo=${turbo.mainKeystrokeMs.toFixed(2)}ms)`,
+			);
+		} else {
+			// Pi 1.10+ already has native prefix reuse; turbo must not regress MainScreen keystroke latency.
+			assert.ok(
+				turbo.mainKeystrokeMs <= stock.mainKeystrokeMs * 1.5 + 0.5,
+				`MainScreen keystroke regressed (stock=${stock.mainKeystrokeMs.toFixed(2)}ms, turbo=${turbo.mainKeystrokeMs.toFixed(2)}ms)`,
+			);
+		}
 		assert.ok(
 			turbo.searchStreamMs < stock.searchStreamMs * 0.5,
 			`expected search(stream) >2x faster (stock=${stock.searchStreamMs.toFixed(1)}ms, turbo=${turbo.searchStreamMs.toFixed(1)}ms)`,

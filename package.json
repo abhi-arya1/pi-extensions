@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Portable Pi coding agent environment: extensions, themes, config, and bootstrap script.",
   "scripts": {
-    "test": "bun test lib/*.test.ts"
+    "test": "bash scripts/check.sh --tests-only",
+    "check": "bash scripts/check.sh"
   },
   "keywords": [
     "pi-package"
@@ -17,6 +18,7 @@
       "./extensions/prompt-stash.ts",
       "./extensions/ask-questions.ts",
       "./extensions/rex-resume.ts",
+      "./extensions/rex-agents.ts",
       "./extensions/optchat-viewer.ts",
       "./extensions/interrupt-send.ts",
       "./extensions/bash-plus.ts",
@@ -29,11 +31,13 @@
       "./extensions/secrets.ts",
       "./extensions/tui-turbo.ts",
       "./extensions/meter.ts",
-      "./extensions/tool-mount.ts",
+      "./extensions/session-basics.ts",
       "./extensions/probe.ts",
       "./extensions/statusbar.ts",
       "./extensions/goal.ts",
-      "./extensions/pi-web.ts"
+      "./extensions/pi-web.ts",
+      "./extensions/codex-recovery.ts",
+      "./extensions/fast.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"

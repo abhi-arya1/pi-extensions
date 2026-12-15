@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+REPO_DIR="$(pwd)"
+
+# Find Pi's installed release node_modules so @earendil-works/pi-* and typebox resolve cleanly
+PI_NODE_MODULES=""
+for candidate in \
+  "${HOME}/.pi/agent/install/current/node_modules" \
+  "${HOME}/.pi/agent/install/releases/"*/node_modules; do
+  if [[ -d "$candidate/@earendil-works/pi-coding-agent" ]]; then
+    PI_NODE_MODULES="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$PI_NODE_MODULES" ]]; then
+  echo "Warning: Pi bundled node_modules not found; Pi-dependent tests may fail." >&2
+fi
+
+# Exercise a clean sandboxed HOME (never mutates real ~/.pi/agent or ~/.optchat)
+mkdir -p "$HOME/Temp"
+sandbox="$(mktemp -d "$HOME/Temp/pi-ext-check-XXXXXX")"
+cleanup() {
+  if [[ -L "$REPO_DIR/node_modules" && "$(readlink "$REPO_DIR/node_modules")" == "$PI_NODE_MODULES" ]]; then
+    rm -f "$REPO_DIR/node_modules"
+  fi
+  rm -rf "$sandbox"
+}
+trap cleanup EXIT
+
+# Temporarily expose Pi's bundled node_modules if repo has no local node_modules
+if [[ -n "$PI_NODE_MODULES" && ! -e "$REPO_DIR/node_modules" ]]; then
+  ln -s "$PI_NODE_MODULES" "$REPO_DIR/node_modules"
+fi
+
+export HOME="$sandbox"
+export PI_CODING_AGENT_DIR="$sandbox/agent"
+unset PI_REX_AGENT_SOCKET PI_REX_CHILD PI_AGENT_PLACEMENT
+mkdir -p "$HOME/Temp" "$PI_CODING_AGENT_DIR"
+
+TESTS_ONLY=0
+if [[ "${1:-}" == "--tests-only" ]]; then
+  TESTS_ONLY=1
+  shift
+fi
+
+# Forward focused test file args directly to node --test
+if (( $# )); then
+  node --test "$@"
+  exit
+fi
+
+failed=()
+run() {
+  local label="$1"
+  shift
+  printf '\n== %s ==\n' "$label"
+  "$@" || failed+=("$label")
+}
+
+# 1. Unit & integration tests (Node native test runner + TS stripping)
+run "Unit & Integration Tests" node --test lib/*.test.ts
+
+if [[ "$TESTS_ONLY" -eq 0 ]]; then
+  # 2. Extension load & parse smoke check (every package.json pi.extensions entry must import cleanly)
+  run "Extension Import Smoke" node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    let count = 0;
+    for (const rel of pkg.pi.extensions) {
+      const mod = await import("./" + rel.replace(/^\.\//, ""));
+      if (typeof mod.default !== "function") {
+        throw new Error(rel + " missing default export function");
+      }
+      count++;
+    }
+    console.log("All " + count + " extensions imported cleanly.");
+  '
+
+  # 3. Manifest parity check (every extensions/*.ts is in package.json pi.extensions)
+  run "Manifest Parity" node --input-type=module -e '
+    import { readdirSync, readFileSync } from "node:fs";
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    const listed = new Set(pkg.pi.extensions.map((p) => p.replace(/^\.\/extensions\//, "")));
+    const onDisk = new Set(readdirSync("extensions").filter((f) => f.endsWith(".ts")));
+    const missingFromPkg = [...onDisk].filter((f) => !listed.has(f));
+    const missingFromDisk = [...listed].filter((f) => !onDisk.has(f));
+    if (missingFromPkg.length || missingFromDisk.length) {
+      throw new Error(JSON.stringify({ missingFromPkg, missingFromDisk }));
+    }
+    console.log("Manifest parity OK (" + onDisk.size + " extensions).");
+  '
+
+  # 4. Syntax/transpile check across all TS files
+  if command -v bun >/dev/null 2>&1; then
+    run "Transpile Check" bun -e '
+      import { readdirSync, readFileSync } from "node:fs";
+      import { join } from "node:path";
+      const transpiler = new Bun.Transpiler({ loader: "ts" });
+      let checked = 0;
+      for (const dir of ["extensions", "lib"]) {
+        for (const f of readdirSync(dir)) {
+          if (!f.endsWith(".ts")) continue;
+          transpiler.transformSync(readFileSync(join(dir, f), "utf8"));
+          checked++;
+        }
+      }
+      console.log("Transpiled " + checked + " TypeScript files cleanly.");
+    '
+  fi
+fi
+
+if (( ${#failed[@]} )); then
+  printf '\nFailed checks: %s\n' "${failed[*]}" >&2
+  exit 1
+fi
+printf '\nAll checks passed.\n'

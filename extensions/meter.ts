@@ -15,7 +15,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	aggregateSessionUsage,
 	formatMeterReport,
@@ -76,6 +76,7 @@ export default function meterExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "session_state",
 		label: "session_state",
+		exposure: "codemode",
 		description:
 			"Read-only self-regulation meter: returns current context window %, cumulative token/cache/USD usage, elapsed time, active tool count, and OptChat memory budget.",
 		parameters: Type.Object({

@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Container, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	formatCheckReport,
 	formatDiffChanges,
@@ -167,6 +167,7 @@ export default function tlaExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "tla_check",
 		label: "TLA+ Check",
+		exposure: "codemode",
 		description:
 			"Model-check a TLA+ specification using `everystate` (fast native TLC-compatible checker, no Java). " +
 			"Returns clean per-step state diffs (including inside functions/records) on counterexamples, " +
@@ -401,6 +402,7 @@ export default function tlaExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "tla_conform",
 		label: "TLA+ Conform",
+		exposure: "codemode",
 		description:
 			"Verify that a recorded JSONL execution trace from real code conforms to a TLA+ specification using `everystate conform`.",
 		promptSnippet: "Verify a real execution JSONL trace against a .tla spec with everystate conform",

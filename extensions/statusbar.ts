@@ -14,7 +14,7 @@
 
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import {
 	computeExactPercent,
 	computePercent,
@@ -246,6 +246,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "statusbar",
 		label: "Statusbar",
+		exposure: "codemode",
 		description:
 			"Show or update a tqdm-style live progress bar above the composer for long-horizon/multi-step tasks (displays animated % bar, step count, elapsed time, ETA, and one-line current activity). Call with action='start' at the start of any multi-step task, 'update' as steps progress, and 'finish' (or 'clear') when done.",
 		parameters: StatusbarParams,

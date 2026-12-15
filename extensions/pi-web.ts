@@ -10,8 +10,8 @@
  *   2. Exa REST API if `EXA_API_KEY` (or `~/.pi/agent/web-search.json` `exaApiKey`) is configured.
  *   3. Exa free MCP endpoint (`https://mcp.exa.ai/mcp`) as zero-config fallback.
  *
- * Heavy multi-provider / YouTube / Chrome-cookie research remains available via
- * `mount_tools({ mount: ["web"] })` (`pi-web-access`).
+ * Replaces heavy multi-provider web tool schemas with lightweight codemode-only
+ * `tools.web.search` and `tools.web.open`.
  */
 
 import { existsSync, readFileSync } from "node:fs";
