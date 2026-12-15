@@ -31,6 +31,7 @@ import {
 export default function toolMountExtension(pi: ExtensionAPI) {
 	let slimAppliedForSession = false;
 	let cachedSkills: SkillIndexEntry[] = [];
+	let initTimer: ReturnType<typeof setTimeout> | undefined;
 
 	const applySlimIfNeeded = () => {
 		if (slimAppliedForSession) return;
@@ -54,11 +55,25 @@ export default function toolMountExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		slimAppliedForSession = false;
+		if (initTimer) clearTimeout(initTimer);
 		// Defer one tick so all extensions have finished registering their tools.
-		setTimeout(() => {
-			applySlimIfNeeded();
-			updateStatusBadge(ctx);
+		initTimer = setTimeout(() => {
+			initTimer = undefined;
+			try {
+				applySlimIfNeeded();
+				updateStatusBadge(ctx);
+			} catch {
+				// Ignore stale ctx/runtime if session shut down before tick fired
+			}
 		}, 0);
+		initTimer.unref?.();
+	});
+
+	pi.on("session_shutdown", () => {
+		if (initTimer) {
+			clearTimeout(initTimer);
+			initTimer = undefined;
+		}
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {

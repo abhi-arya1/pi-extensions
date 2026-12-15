@@ -55,16 +55,21 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 			(_tui, theme) => ({
 				invalidate() {},
 				render(): string[] {
-					if (latestCtx?.hasPendingMessages()) {
-						return [
-							theme.fg(
-								"dim",
-								" ↳ Ctrl+Enter to send first queued (bg running cmd) · Ctrl+Alt+Enter to kill & send",
-							),
-						];
-					}
-					if (lastRunAborted && latestCtx?.isIdle() && !latestCtx.ui.getEditorText().trim()) {
-						return [theme.fg("dim", " ↳ Ctrl+Enter or /c to continue")];
+					if (!latestCtx) return [];
+					try {
+						if (latestCtx.hasPendingMessages()) {
+							return [
+								theme.fg(
+									"dim",
+									" ↳ Ctrl+Enter to send first queued (bg running cmd) · Ctrl+Alt+Enter to kill & send",
+								),
+							];
+						}
+						if (lastRunAborted && latestCtx.isIdle() && !latestCtx.ui.getEditorText().trim()) {
+							return [theme.fg("dim", " ↳ Ctrl+Enter or /c to continue")];
+						}
+					} catch {
+						latestCtx = null;
 					}
 					return [];
 				},
@@ -269,6 +274,8 @@ export default function interruptSendExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		resetState(ctx);
+		latestCtx = null;
+		widgetRegistered = false;
 	});
 
 	pi.registerShortcut("ctrl+enter", {

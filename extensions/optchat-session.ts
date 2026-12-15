@@ -445,6 +445,21 @@ export default function optchatSession(pi: ExtensionAPI) {
   let compactStartStats: { pending: number; viewBytes: number; summaryNodes: number; startedAt: number } | null = null;
   let compactDoneBanner: { text: string; expiresAt: number } | null = null;
   let compactDoneTimer: ReturnType<typeof setTimeout> | undefined;
+  const deferredTimers = new Set<ReturnType<typeof setTimeout>>();
+  let disposed = false;
+  const scheduleDeferred = (fn: () => void, ms: number) => {
+    const t = setTimeout(() => {
+      deferredTimers.delete(t);
+      if (disposed) return;
+      try {
+        fn();
+      } catch {
+        // Ignore stale ctx/runtime after session replacement or reload
+      }
+    }, ms);
+    t.unref?.();
+    deferredTimers.add(t);
+  };
 
   const syncRexSessionName = (label: string) => {
     if (!process.env.REX_SESSION || label === lastRexLabel) return;
@@ -636,7 +651,12 @@ export default function optchatSession(pi: ExtensionAPI) {
         compactDoneTimer = setTimeout(() => {
           compactDoneBanner = null;
           compactDoneTimer = undefined;
-          pi.events.emit("optchat:compaction", { kind: "idle" });
+          if (disposed) return;
+          try {
+            pi.events.emit("optchat:compaction", { kind: "idle" });
+          } catch {
+            // Ignore stale runtime
+          }
         }, 4000);
         compactDoneTimer.unref?.();
       } else if (!compactDoneBanner || Date.now() >= compactDoneBanner.expiresAt) {
@@ -658,6 +678,7 @@ export default function optchatSession(pi: ExtensionAPI) {
   };
 
   pi.on("session_start", async (event, ctx) => {
+    disposed = false;
     const flagAgent = pi.getFlag("optchat-agent");
     if (flagAgent !== undefined) return;
 
@@ -722,19 +743,26 @@ export default function optchatSession(pi: ExtensionAPI) {
     }
 
     // Defer slightly so our clean UI wins after pi-optchat mounts its widget/title
-    setTimeout(() => updateUi(ctx), 150).unref?.();
-    setTimeout(() => updateUi(ctx), 600).unref?.();
+    scheduleDeferred(() => updateUi(ctx), 150);
+    scheduleDeferred(() => updateUi(ctx), 600);
     if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => updateUi(ctx), 2000);
+    pollTimer = setInterval(() => {
+      if (disposed) return;
+      try {
+        updateUi(ctx);
+      } catch {
+        // Ignore stale ctx after session replacement or reload
+      }
+    }, 2000);
     pollTimer.unref?.();
   });
 
   pi.on("model_select", (_event, ctx) => {
     // Re-sync footer ownership when switching between devin and non-devin models
     if (ctx.model?.provider !== "devin") {
-      setTimeout(() => {
+      scheduleDeferred(() => {
         if (ctx.model?.provider !== "devin" && activeProfile) mountFooter(ctx);
-      }, 50).unref?.();
+      }, 50);
     }
     updateUi(ctx);
   });
@@ -742,8 +770,11 @@ export default function optchatSession(pi: ExtensionAPI) {
   pi.on("turn_end", (_event, ctx) => updateUi(ctx));
   pi.on("agent_settled", (_event, ctx) => updateUi(ctx));
   pi.on("session_shutdown", () => {
+    disposed = true;
     if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined; }
     if (compactDoneTimer) { clearTimeout(compactDoneTimer); compactDoneTimer = undefined; }
+    for (const t of deferredTimers) clearTimeout(t);
+    deferredTimers.clear();
     activeProfile = undefined;
     cachedStats = null;
     compactStartStats = null;

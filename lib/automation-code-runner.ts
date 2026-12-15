@@ -38,12 +38,23 @@ export interface AutomationCodeInput {
 	event?: unknown;
 }
 
+export interface AutomationStatusbarUpdate {
+	action?: "start" | "update" | "finish" | "error" | "clear";
+	label?: string;
+	activity?: string;
+	current?: number;
+	total?: number;
+	etaSec?: number;
+	persist?: boolean;
+}
+
 export interface AutomationCodeResult {
 	ok: boolean;
 	state?: unknown;
 	hasState: boolean;
 	done?: boolean;
 	send?: { prompt: string; urgent?: boolean };
+	statusbar?: AutomationStatusbarUpdate;
 	consoleOutput: string;
 	toolCalls: Array<{ name: string; status: string }>;
 	error?: string;
@@ -683,12 +694,34 @@ export async function runAutomationCode(opts: RunAutomationCodeOptions): Promise
 						send = { prompt: s.prompt, urgent: Boolean(s.urgent) };
 					}
 				}
+				let statusbar: AutomationStatusbarUpdate | undefined;
+				if (obj.statusbar && typeof obj.statusbar === "object") {
+					const sb = obj.statusbar as Record<string, unknown>;
+					const action =
+						sb.action === "start" ||
+						sb.action === "update" ||
+						sb.action === "finish" ||
+						sb.action === "error" ||
+						sb.action === "clear"
+							? sb.action
+							: undefined;
+					statusbar = {
+						action,
+						label: typeof sb.label === "string" ? sb.label : undefined,
+						activity: typeof sb.activity === "string" ? sb.activity : undefined,
+						current: typeof sb.current === "number" && Number.isFinite(sb.current) ? sb.current : undefined,
+						total: typeof sb.total === "number" && Number.isFinite(sb.total) ? sb.total : undefined,
+						etaSec: typeof sb.etaSec === "number" && Number.isFinite(sb.etaSec) ? sb.etaSec : undefined,
+						persist: typeof sb.persist === "boolean" ? sb.persist : true,
+					};
+				}
 				return {
 					ok: true,
 					hasState,
 					state: hasState ? obj.state : undefined,
 					done,
 					send,
+					statusbar,
 					consoleOutput,
 					toolCalls: res.calls ?? [],
 					durationMs,

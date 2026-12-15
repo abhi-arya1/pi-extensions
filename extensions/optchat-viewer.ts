@@ -997,6 +997,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    lastCtx = null;
     unsubTerminalInput?.();
     unsubTerminalInput = null;
   });

@@ -126,13 +126,18 @@ export default function (pi: ExtensionAPI) {
 
 	function updateStatus(ctx?: ExtensionContext): void {
 		const target = ctx ?? latestCtx;
-		if (!target?.hasUI) return;
-		if (!enabled) {
-			target.ui.setStatus(STATUS_KEY, target.ui.theme.fg("dim", "auto: off"));
-		} else if (disarmedByAbort) {
-			target.ui.setStatus(STATUS_KEY, target.ui.theme.fg("warning", "auto: paused (Esc)"));
-		} else {
-			target.ui.setStatus(STATUS_KEY, undefined);
+		if (!target) return;
+		try {
+			if (!target.hasUI) return;
+			if (!enabled) {
+				target.ui.setStatus(STATUS_KEY, target.ui.theme.fg("dim", "auto: off"));
+			} else if (disarmedByAbort) {
+				target.ui.setStatus(STATUS_KEY, target.ui.theme.fg("warning", "auto: paused (Esc)"));
+			} else {
+				target.ui.setStatus(STATUS_KEY, undefined);
+			}
+		} catch {
+			if (!ctx || target === latestCtx) latestCtx = undefined;
 		}
 	}
 
@@ -493,6 +498,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		latestCtx = undefined;
 		if (coalesceTimer) {
 			clearTimeout(coalesceTimer);
 			coalesceTimer = undefined;

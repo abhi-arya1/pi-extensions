@@ -247,6 +247,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	let nextSessionSeq = 1;
 	let isGlobalLeader = false;
 	let latestCtx: ExtensionContext | undefined;
+	let disposed = false;
 	let schedulerTimer: ReturnType<typeof setInterval> | undefined;
 	let leaderTimer: ReturnType<typeof setInterval> | undefined;
 	let httpServer: http.Server | undefined;
@@ -311,25 +312,31 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	}
 
 	function updateStatusBar() {
-		if (!latestCtx?.hasUI) return;
-		const active = activeAutomations();
-		if (active.length === 0) {
-			latestCtx.ui.setStatus(STATUS_KEY, undefined);
-			return;
+		if (disposed || !latestCtx) return;
+		try {
+			if (!latestCtx.hasUI) return;
+			const active = activeAutomations();
+			if (active.length === 0) {
+				latestCtx.ui.setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const theme = latestCtx.ui.theme;
+			const sessionCount = active.filter((a) => a.scope === "session").length;
+			const globalCount = active.filter((a) => a.scope === "global").length;
+			const label =
+				globalCount > 0 && sessionCount > 0
+					? `${active.length} auto (${sessionCount}s/${globalCount}g)`
+					: globalCount > 0
+						? `${globalCount} global auto${globalCount === 1 ? "" : "s"}`
+						: `${sessionCount} auto${sessionCount === 1 ? "" : "s"}`;
+			latestCtx.ui.setStatus(STATUS_KEY, theme.fg("accent", `◷ ${label}`));
+		} catch {
+			latestCtx = undefined;
 		}
-		const theme = latestCtx.ui.theme;
-		const sessionCount = active.filter((a) => a.scope === "session").length;
-		const globalCount = active.filter((a) => a.scope === "global").length;
-		const label =
-			globalCount > 0 && sessionCount > 0
-				? `${active.length} auto (${sessionCount}s/${globalCount}g)`
-				: globalCount > 0
-					? `${globalCount} global auto${globalCount === 1 ? "" : "s"}`
-					: `${sessionCount} auto${sessionCount === 1 ? "" : "s"}`;
-		latestCtx.ui.setStatus(STATUS_KEY, theme.fg("accent", `◷ ${label}`));
 	}
 
 	function emitWake(rec: AutomationRecord, summary: string, body: string, urgent = false, meta?: Record<string, unknown>) {
+		if (disposed) return false;
 		const now = Date.now();
 		if (rec.lastWakeAt && now - rec.lastWakeAt < rec.minWakeIntervalSec * 1000 && !urgent) {
 			return false;
@@ -351,8 +358,12 @@ export default function automationsExtension(pi: ExtensionAPI) {
 				...meta,
 			},
 		};
-		pi.events.emit(AUTONOMY_EVENTS.WAKE, signal);
-		return true;
+		try {
+			pi.events.emit(AUTONOMY_EVENTS.WAKE, signal);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	function stopEventRuntime(id: string) {
@@ -580,6 +591,17 @@ export default function automationsExtension(pi: ExtensionAPI) {
 				rec.consecutiveErrors = 0;
 				rec.lastError = undefined;
 
+				if (result.statusbar && !disposed) {
+					try {
+						pi.events.emit("statusbar:set", {
+							...result.statusbar,
+							owner: `automation:${rec.id}`,
+						});
+					} catch {
+						// Extension runtime became stale
+					}
+				}
+
 				const shouldComplete =
 					Boolean(result.done) ||
 					rec.trigger.type === "at" ||
@@ -794,6 +816,7 @@ export default function automationsExtension(pi: ExtensionAPI) {
 
 	// Lifecycle
 	pi.on("session_start", async (_event, ctx) => {
+		disposed = false;
 		latestCtx = ctx;
 
 		// Clear previous event queues
@@ -832,6 +855,8 @@ export default function automationsExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		disposed = true;
+		latestCtx = undefined;
 		if (schedulerTimer) {
 			clearInterval(schedulerTimer);
 			schedulerTimer = undefined;

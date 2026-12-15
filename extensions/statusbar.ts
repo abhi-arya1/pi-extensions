@@ -75,6 +75,11 @@ const StatusbarParams = Type.Object({
 			minimum: 0,
 		}),
 	),
+	persist: Type.Optional(
+		Type.Boolean({
+			description: "If true, keep the bar visible across agent turn settle (for background jobs / automations). Clear manually with action='finish' or 'clear'.",
+		}),
+	),
 });
 
 function themeToPalette(theme: Theme): StatusbarPalette {
@@ -93,6 +98,7 @@ function themeToPalette(theme: Theme): StatusbarPalette {
 
 export default function statusbarExtension(pi: ExtensionAPI) {
 	let state: StatusbarState | null = null;
+	let persistOnSettle = false;
 	let tween: StatusbarTween | null = null;
 	let tickTimer: ReturnType<typeof setInterval> | undefined;
 	let animTimer: ReturnType<typeof setInterval> | undefined;
@@ -165,6 +171,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		stopAnim();
 		stopAutoClear();
 		state = null;
+		persistOnSettle = false;
 		requestRender = undefined;
 		const target = ctx ?? lastCtx;
 		if (target?.hasUI) {
@@ -259,6 +266,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 				stopAutoClear();
 				stopAnim();
 				frame = 0;
+				persistOnSettle = Boolean(params.persist);
 				state = {
 					label: params.label ? sanitizeOneLine(params.label) : undefined,
 					activity: sanitizeOneLine(params.activity ?? params.label ?? "Working…"),
@@ -281,6 +289,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 				if (params.current !== undefined) state.current = params.current;
 				if (params.total !== undefined) state.total = params.total;
 				if (params.etaSec !== undefined) state.etaSec = params.etaSec;
+				if (params.persist !== undefined) persistOnSettle = Boolean(params.persist);
 				state.phase = "running";
 				state.endedAt = undefined;
 				startTween(prevPct, computeExactPercent(state), now);
@@ -372,7 +381,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Shared event bus bridge so companion extensions (e.g. /goal) can mirror progress
+	// Shared event bus bridge so companion extensions (e.g. /goal, automations) can mirror progress
 	// into the statusbar without coupling directly to this file.
 	pi.events.on("statusbar:set", (raw: unknown) => {
 		const payload = raw as
@@ -383,6 +392,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 					current?: number;
 					total?: number;
 					etaSec?: number;
+					persist?: boolean;
 					owner?: string;
 			  }
 			| undefined;
@@ -395,10 +405,11 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		}
 		if (payload.action === "start" || !state) {
 			stopAnim();
+			persistOnSettle = Boolean(payload.persist);
 			state = {
 				phase: payload.action === "error" ? "error" : payload.action === "finish" ? "done" : "running",
-				label: payload.label,
-				activity: payload.activity ?? "",
+				label: payload.label ? sanitizeOneLine(payload.label) : undefined,
+				activity: sanitizeOneLine(payload.activity ?? ""),
 				current: payload.current ?? 0,
 				total: payload.total,
 				startedAt: now,
@@ -415,12 +426,14 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 			}
 			return;
 		}
-		if (payload.label !== undefined) state.label = payload.label;
-		if (payload.activity !== undefined) state.activity = payload.activity;
+		if (payload.label !== undefined) state.label = sanitizeOneLine(payload.label);
+		if (payload.activity !== undefined) state.activity = sanitizeOneLine(payload.activity);
 		if (payload.current !== undefined) state.current = payload.current;
 		if (payload.total !== undefined) state.total = payload.total;
 		if (payload.etaSec !== undefined) state.etaSec = payload.etaSec;
+		if (payload.persist !== undefined) persistOnSettle = Boolean(payload.persist);
 		if (payload.action === "finish") {
+			persistOnSettle = false;
 			state.phase = "done";
 			state.endedAt = now;
 			if (typeof state.total === "number" && state.total > 0) state.current = state.total;
@@ -429,6 +442,7 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 			mountWidget(lastCtx);
 			scheduleAutoClear(lastCtx);
 		} else if (payload.action === "error") {
+			persistOnSettle = false;
 			state.phase = "error";
 			state.endedAt = now;
 			state.etaSec = undefined;
@@ -443,10 +457,17 @@ export default function statusbarExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	// Keep lastCtx fresh on session start so event-bus updates (e.g. automations) work immediately after reload
+	pi.on("session_start", (_event, ctx) => {
+		lastCtx = ctx;
+	});
+
 	// On settle: if the run was aborted (Ctrl+C / Esc), mark the bar as interrupted
-	// rather than jumping to 100% done. Only auto-finish on clean, non-aborted settle.
+	// rather than jumping to 100% done. Only auto-finish on clean, non-aborted settle
+	// (unless persist=true, e.g. tracking a background job / automation across turns).
 	pi.on("agent_settled", (event, ctx) => {
 		if (!state || state.phase !== "running") return;
+		if (persistOnSettle && !event.aborted) return;
 		const now = Date.now();
 		if (event.aborted) {
 			stopAnim();

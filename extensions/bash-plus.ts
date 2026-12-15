@@ -209,6 +209,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	const jobs = new Map<string, BgJob>();
 	const foregroundStack: BgJob[] = [];
 	let latestCtx: ExtensionContext | undefined;
+	let disposed = false;
 
 	function runningBgJobs(): BgJob[] {
 		return [...jobs.values()].filter((j) => !j.foreground && j.status === "running");
@@ -243,39 +244,63 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	}
 
 	function updateUi(ctx?: ExtensionContext): void {
+		if (disposed) return;
 		const c = ctx ?? latestCtx;
-		if (!c?.hasUI) return;
+		if (!c) return;
+		try {
+			if (!c.hasUI) return;
 
-		if (lastDoneBanner && Date.now() >= lastDoneBanner.expiresAt) {
-			lastDoneBanner = undefined;
-		}
+			if (lastDoneBanner && Date.now() >= lastDoneBanner.expiresAt) {
+				lastDoneBanner = undefined;
+			}
 
-		const running = runningBgJobs();
-		const parts: string[] = [];
-		if (running.length > 0) {
-			const label = running.length === 1 ? "1 command" : `${running.length} commands`;
-			parts.push(c.ui.theme.fg("accent", label));
-		}
-		if (lastDoneBanner) {
-			parts.push(c.ui.theme.fg(lastDoneBanner.ok ? "success" : "error", lastDoneBanner.text));
-		}
-		if (parts.length > 0) {
-			c.ui.setStatus(STATUS_KEY, parts.join(c.ui.theme.fg("dim", " · ")));
-		} else {
-			c.ui.setStatus(STATUS_KEY, undefined);
-		}
+			const running = runningBgJobs();
+			const parts: string[] = [];
+			if (running.length > 0) {
+				const label = running.length === 1 ? "1 command" : `${running.length} commands`;
+				parts.push(c.ui.theme.fg("accent", label));
+			}
+			if (lastDoneBanner) {
+				parts.push(c.ui.theme.fg(lastDoneBanner.ok ? "success" : "error", lastDoneBanner.text));
+			}
+			if (parts.length > 0) {
+				c.ui.setStatus(STATUS_KEY, parts.join(c.ui.theme.fg("dim", " · ")));
+			} else {
+				c.ui.setStatus(STATUS_KEY, undefined);
+			}
 
-		// Show a subtle hint while a foreground bash command is running
-		const fg = foregroundStack[foregroundStack.length - 1];
-		if (fg) {
-			const elapsed = formatDuration(Date.now() - fg.startedAt);
-			c.ui.setWidget(
-				WIDGET_KEY,
-				[c.ui.theme.fg("dim", ` ↳ Alt+B to run in background (${elapsed})`)],
-				{ placement: "aboveEditor" },
+			// Show a subtle hint while a foreground bash command is running
+			const fg = foregroundStack[foregroundStack.length - 1];
+			if (fg) {
+				const elapsed = formatDuration(Date.now() - fg.startedAt);
+				c.ui.setWidget(
+					WIDGET_KEY,
+					[c.ui.theme.fg("dim", ` ↳ Alt+B to run in background (${elapsed})`)],
+					{ placement: "aboveEditor" },
+				);
+			} else {
+				c.ui.setWidget(WIDGET_KEY, undefined);
+			}
+		} catch {
+			// Context became stale after session replacement or reload
+			if (!ctx || c === latestCtx) latestCtx = undefined;
+		}
+	}
+
+	function notifyJobFinished(job: BgJob, code: number | null, sig: NodeJS.Signals | null): void {
+		if (disposed || !latestCtx) return;
+		try {
+			if (!latestCtx.hasUI) return;
+			const statusStr = sig ? `signal ${sig}` : `exit ${code ?? 0}`;
+			const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
+			const prefix = !sig && (code ?? 0) === 0 ? "✓" : "✗";
+			latestCtx.ui.notify(
+				`${prefix} ${job.id} finished (${statusStr}, ${dur}): ${singleLine(job.command, 48)}`,
+				!sig && (code ?? 0) === 0 ? "info" : "warning",
 			);
-		} else {
-			c.ui.setWidget(WIDGET_KEY, undefined);
+		} catch {
+			// Context became stale after session replacement or reload
+			latestCtx = undefined;
 		}
 	}
 
@@ -448,19 +473,12 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 						notifyExitListeners(job);
 
 						if (detached) {
-							showDoneBanner(job);
-							updateUi();
-							if (latestCtx?.hasUI) {
-								const statusStr =
-									sig ? `signal ${sig}` : `exit ${code ?? 0}`;
-								const dur = formatDuration(job.exitedAt - job.startedAt);
-								const prefix = !sig && (code ?? 0) === 0 ? "✓" : "✗";
-								latestCtx.ui.notify(
-									`${prefix} ${job.id} finished (${statusStr}, ${dur}): ${singleLine(job.command, 48)}`,
-									!sig && (code ?? 0) === 0 ? "info" : "warning",
-								);
+							if (!disposed) {
+								showDoneBanner(job);
+								updateUi();
+								notifyJobFinished(job, code, sig);
+								emitJobWake(job);
 							}
-							emitJobWake(job);
 							return;
 						}
 
@@ -495,7 +513,7 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	}
 
 	function emitJobWake(job: BgJob): void {
-		if (!job.wakeOnExit) return;
+		if (disposed || !job.wakeOnExit) return;
 		const statusStr = job.signal ? `signal ${job.signal}` : `code ${job.exitCode ?? 0}`;
 		const dur = formatDuration((job.exitedAt ?? Date.now()) - job.startedAt);
 		const summary = `${job.id} exited (${statusStr}, ${dur})`;
@@ -522,7 +540,11 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 				logPath: job.logPath,
 			},
 		};
-		pi.events.emit(AUTONOMY_EVENTS.WAKE, wake);
+		try {
+			pi.events.emit(AUTONOMY_EVENTS.WAKE, wake);
+		} catch {
+			// Extension runtime became stale after session replacement or reload
+		}
 	}
 
 	function startDetachedCommand(command: string, cwd: string, wakeOnExit = true): BgJob {
@@ -598,17 +620,10 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 			job.signal = sig;
 			logStream.end();
 			notifyExitListeners(job);
+			if (disposed) return;
 			showDoneBanner(job);
 			updateUi();
-			if (latestCtx?.hasUI) {
-				const statusStr = sig ? `signal ${sig}` : `exit ${code ?? 0}`;
-				const dur = formatDuration(job.exitedAt - job.startedAt);
-				const prefix = !sig && (code ?? 0) === 0 ? "✓" : "✗";
-				latestCtx.ui.notify(
-					`${prefix} ${job.id} finished (${statusStr}, ${dur}): ${singleLine(job.command, 48)}`,
-					!sig && (code ?? 0) === 0 ? "info" : "warning",
-				);
-			}
+			notifyJobFinished(job, code, sig);
 			emitJobWake(job);
 		});
 
@@ -1144,12 +1159,15 @@ export default function backgroundBashExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", (_event, ctx) => {
+		disposed = false;
 		latestCtx = ctx;
 		bindAltB(ctx);
 		updateUi(ctx);
 	});
 
 	pi.on("session_shutdown", () => {
+		disposed = true;
+		latestCtx = undefined;
 		unsubInput?.();
 		unsubInput = undefined;
 		if (fgTimer) {
