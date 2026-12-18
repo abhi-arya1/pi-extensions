@@ -34,14 +34,14 @@ for ext in "$REPO_DIR"/extensions/*.ts; do
   echo "  ext:   $name -> $ext"
 done
 
-# 1b. Install pi-web runtime deps if needed (prefer bun, fallback to npm)
-if [[ -f "$REPO_DIR/lib/pi-web/package.json" && ! -d "$REPO_DIR/lib/pi-web/node_modules" ]]; then
+# 1b. Install runtime deps at repo root if needed (matches Pi git-package installs)
+if [[ ! -d "$REPO_DIR/node_modules/@mozilla/readability" ]]; then
   if command -v bun >/dev/null 2>&1; then
-    run bash -c "cd '$REPO_DIR/lib/pi-web' && bun install --production --no-save --silent"
-    echo "  deps:  installed lib/pi-web/node_modules (bun)"
+    run bash -c "cd '$REPO_DIR' && bun install --omit=dev --omit=peer --no-save --silent"
+    echo "  deps:  installed node_modules (bun)"
   else
-    run bash -c "cd '$REPO_DIR/lib/pi-web' && npm ci --legacy-peer-deps --omit=dev --no-audit --no-fund --silent"
-    echo "  deps:  installed lib/pi-web/node_modules (npm)"
+    run bash -c "cd '$REPO_DIR' && npm install --omit=dev --legacy-peer-deps --no-package-lock --no-audit --no-fund --silent"
+    echo "  deps:  installed node_modules (npm)"
   fi
 fi
 

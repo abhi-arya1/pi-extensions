@@ -21,7 +21,15 @@ fi
 # Exercise a clean sandboxed HOME (never mutates real ~/.pi/agent or ~/.optchat)
 mkdir -p "$HOME/Temp"
 sandbox="$(mktemp -d "$HOME/Temp/pi-ext-check-XXXXXX")"
+CREATED_NODE_MODULES=0
+LINKED_PEERS=()
 cleanup() {
+  for p in "${LINKED_PEERS[@]+${LINKED_PEERS[@]}}"; do
+    [[ -L "$p" ]] && rm -f "$p"
+  done
+  if [[ "$CREATED_NODE_MODULES" -eq 1 && -d "$REPO_DIR/node_modules" ]]; then
+    rmdir "$REPO_DIR/node_modules" 2>/dev/null || true
+  fi
   if [[ -L "$REPO_DIR/node_modules" && "$(readlink "$REPO_DIR/node_modules")" == "$PI_NODE_MODULES" ]]; then
     rm -f "$REPO_DIR/node_modules"
   fi
@@ -29,9 +37,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Temporarily expose Pi's bundled node_modules if repo has no local node_modules
-if [[ -n "$PI_NODE_MODULES" && ! -e "$REPO_DIR/node_modules" ]]; then
-  ln -s "$PI_NODE_MODULES" "$REPO_DIR/node_modules"
+# Temporarily expose Pi's bundled peer deps (@earendil-works, typebox) into node_modules
+if [[ -n "$PI_NODE_MODULES" ]]; then
+  if [[ ! -e "$REPO_DIR/node_modules" ]]; then
+    mkdir -p "$REPO_DIR/node_modules"
+    CREATED_NODE_MODULES=1
+  fi
+  if [[ -d "$REPO_DIR/node_modules" && ! -L "$REPO_DIR/node_modules" ]]; then
+    for peer in "@earendil-works" "typebox"; do
+      if [[ -e "$PI_NODE_MODULES/$peer" && ! -e "$REPO_DIR/node_modules/$peer" ]]; then
+        ln -s "$PI_NODE_MODULES/$peer" "$REPO_DIR/node_modules/$peer"
+        LINKED_PEERS+=("$REPO_DIR/node_modules/$peer")
+      fi
+    done
+  fi
 fi
 
 export HOME="$sandbox"

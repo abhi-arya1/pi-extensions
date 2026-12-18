@@ -44,6 +44,13 @@
       "./themes/clean-dark.json"
     ]
   },
+  "dependencies": {
+    "@mozilla/readability": "0.6.0",
+    "ipaddr.js": "2.5.0",
+    "linkedom": "0.18.15",
+    "saxes": "6.0.0",
+    "turndown": "7.2.5"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-agent-core": "*",
