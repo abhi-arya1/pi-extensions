@@ -368,7 +368,7 @@ function wrapExpanded(child: any, theme: any, isError: boolean, isPending: boole
 }
 
 function renderExpandedFallbackCall(toolName: string, args: any, theme: any, context: any, fallback?: ToolRenderer): Box {
-	const isPending = Boolean((context.isPartial || !context.argsComplete) && !context.isError);
+	const isPending = Boolean(context.isPartial && !context.isError);
 	if (fallback?.renderCall) {
 		const inner = fallback.renderCall(args, theme, { ...context, lastComponent: undefined });
 		return wrapExpanded(inner, theme, Boolean(context.isError), isPending);
@@ -420,10 +420,11 @@ function buildCodemodeRenderer(
 			component.clear();
 
 			// Never dump raw JS code in collapsed mode — only show a tiny status while streaming args
-			// before nested tool calls appear. Ctrl+O / click still expands the full script.
-			// When aborted mid-stream, `argsComplete` can remain false while `isError` is true —
-			// let `renderResult` own the single error line instead of showing a stale ◐ row above it.
-			if (!context.isError) {
+			// or running before nested tool calls appear. Ctrl+O / click still expands the full script.
+			// Gate on `context.isPartial`: on session reload/replay, `updateResult` sets `isPartial = false`
+			// without ever calling `setArgsComplete()`, so `!argsComplete` alone would leave a stale ◐ row
+			// above the finished ✓/✗ result line.
+			if (context.isPartial && !context.isError) {
 				const complete = Boolean(context.argsComplete || context.executionStarted);
 				const label = activityLabel(args, complete);
 				if (!context.argsComplete) {
@@ -433,7 +434,7 @@ function buildCodemodeRenderer(
 							theme.fg("dim", "…"),
 						),
 					);
-				} else if (context.isPartial && !context.state?.hasNestedCalls) {
+				} else if (!context.state?.hasNestedCalls) {
 					component.addChild(
 						new SingleLineList(
 							[`  ${theme.fg("warning", "◐")} ${theme.fg("muted", label ?? "running…")}`],
@@ -519,8 +520,16 @@ function buildCodemodeRenderer(
 								? theme.fg("muted", "⊘")
 								: theme.fg("success", "✓");
 					lines.push(`  ${headerIcon} ${theme.fg(context.isError ? "error" : "toolTitle", label)}`);
+					// Preserve inline diff previews for edit/write even when collapsed to the activity label
+					for (const call of calls) {
+						const change = nestedChange(call, changes);
+						if (change) {
+							lines.push(...changeLines(change, theme, false));
+						}
+					}
+				} else {
+					lines.push(...formatNestedCalls(calls, theme, false, changes).flatMap((l) => l.split("\n")));
 				}
-				lines.push(...formatNestedCalls(calls, theme, false, changes).flatMap((l) => l.split("\n")));
 				if (pmSummary) {
 					lines.push(`    ${theme.fg("error", pmSummary)}`);
 				} else if (context.isError && output) {
@@ -561,7 +570,7 @@ function buildAskQuestionsRenderer(fallback: ToolRenderer | undefined): ToolRend
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
+			const isRunning = context.isPartial && !context.isError;
 			if (!isRunning) return component;
 			const summary = summarizeArgs("ask_questions", args);
 			component.addChild(
@@ -654,7 +663,7 @@ function buildCmdToolRenderer(toolName: string, fallback: ToolRenderer | undefin
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
+			const isRunning = context.isPartial && !context.isError;
 			if (!isRunning) return component;
 			const argSummary = formatCmdArgs(args);
 			component.addChild(
@@ -747,7 +756,7 @@ function buildGenericCompactRenderer(toolName: string, fallback: ToolRenderer | 
 					? context.lastComponent
 					: new Container();
 			component.clear();
-			const isRunning = (context.isPartial || !context.argsComplete) && !context.isError;
+			const isRunning = context.isPartial && !context.isError;
 			if (!isRunning) return component;
 			const argSummary = summarizeArgs(toolName, args);
 			component.addChild(
@@ -871,6 +880,8 @@ function buildGroupedRenderer(
 			let count = 1;
 			let summary = summarizeArgs(name, context.args);
 			if (name === "codemode") {
+				// Labeled codemode steps each tell their own story — don't merge them into generic `tool ×N` rows.
+				if (activityLabel(context.args)) return component;
 				const calls: NestedCall[] = result?.details?.calls ?? [];
 				const canGroup =
 					calls.length > 0 &&
