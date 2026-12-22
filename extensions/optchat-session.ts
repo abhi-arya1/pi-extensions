@@ -592,16 +592,20 @@ export default function optchatSession(pi: ExtensionAPI) {
     });
   };
 
+  let isJoinedAside = false;
+
   const updateUi = (ctx: ExtensionContext) => {
     if (!activeProfile) return;
 
     // Hide pi-optchat's redundant below-editor Agents/Usage/Activity bar (F6 & /optchat still work)
     ctx.ui.setWidget("optchat-agents", undefined);
 
-    // Replace pi-optchat's `● π s-<uuid>` tab title with a clean session title (and sync Rex)
-    const label = formatCleanTitle(ctx.cwd, pi.getSessionName());
+    // Replace pi-optchat's `● π s-<uuid>` tab title with a clean session title (and sync Rex for owner panes)
+    const label = isJoinedAside
+      ? `aside · ${formatCleanTitle(ctx.cwd, pi.getSessionName())}`
+      : formatCleanTitle(ctx.cwd, pi.getSessionName());
     ctx.ui.setTitle(label);
-    syncRexSessionName(label);
+    if (!isJoinedAside) syncRexSessionName(label);
 
     const prevStats = cachedStats;
     cachedStats = readOptchatStats(activeProfile);
@@ -681,6 +685,8 @@ export default function optchatSession(pi: ExtensionAPI) {
     disposed = false;
     const flagAgent = pi.getFlag("optchat-agent");
     if (flagAgent !== undefined) return;
+    isJoinedAside =
+      pi.getFlag("optchat-connect") === "join" || process.env.PI_ASIDE === "1";
 
     const flagProfile = pi.getFlag("optchat-profile");
     const entries = ctx.sessionManager.getEntries();
@@ -691,6 +697,8 @@ export default function optchatSession(pi: ExtensionAPI) {
     if (typeof flagProfile === "string" && flagProfile.trim()) {
       activeProfile = flagProfile.trim();
       ensureSessionProfile(activeProfile);
+    } else if (isJoinedAside && process.env.PI_ASIDE_PROFILE?.trim()) {
+      activeProfile = process.env.PI_ASIDE_PROFILE.trim();
     } else if (existing) {
       // Detect forked/cloned sessions: SessionManager copies the parent's `optchat.profile`
       // entry (`s-<parentSid>`), so if `existing` is a per-session `s-*` profile for a
@@ -723,7 +731,8 @@ export default function optchatSession(pi: ExtensionAPI) {
     // session's profile (e.g. resuming a session that's still open in another pane, or
     // restarting after a Pi upgrade). Take over the lock cleanly instead of letting
     // `pi-optchat` fall into the "Start a connected subagent conversation here" menu.
-    if (activeProfile) {
+    // Skip takeover when intentionally joining as a connected aside window!
+    if (activeProfile && !isJoinedAside) {
       const takeover = await takeoverProfileLock(profileDir(activeProfile));
       if (takeover.takenOver && takeover.previousPid) {
         ctx.ui.notify(
@@ -776,6 +785,7 @@ export default function optchatSession(pi: ExtensionAPI) {
     for (const t of deferredTimers) clearTimeout(t);
     deferredTimers.clear();
     activeProfile = undefined;
+    isJoinedAside = false;
     cachedStats = null;
     compactStartStats = null;
     compactDoneBanner = null;

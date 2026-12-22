@@ -39,7 +39,8 @@
       "./extensions/pi-web.ts",
       "./extensions/codex-recovery.ts",
       "./extensions/fast.ts",
-      "./extensions/rename.ts"
+      "./extensions/rename.ts",
+      "./extensions/aside.ts"
     ],
     "themes": [
       "./themes/clean-dark.json"
