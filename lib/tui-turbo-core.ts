@@ -110,12 +110,23 @@ export interface TuiTurboOptions {
 	virtualResizeOverscanRows?: number;
 }
 
+interface IndexedChildLinesAnchor {
+	readonly path: readonly number[];
+	readonly component: Component;
+	readonly textBefore: number;
+	readonly place: { readonly kind: "text" } | { readonly kind: "blank"; readonly blankRowsAbove: number };
+}
+
 interface IndexedChildLines {
 	readonly width: number;
 	readonly children: readonly Component[];
 	readonly parts: readonly (readonly string[])[];
 	readonly lines: string[];
 	readonly offsets: readonly number[];
+	/** Total line count — matches Pi 1.11+ ChildLines.height for ScrollView resize anchoring. */
+	readonly height: number;
+	/** Snapshot of nested Container layouts at render time (immutable across subsequent resizes). */
+	readonly nestedLayouts?: readonly (IndexedChildLines | undefined)[];
 	/**
 	 * Phase 2 virtualized resize metadata: when `staleCount > 0`, `partWidths[i]`
 	 * tracks the width at which `parts[i]` was actually rendered. Any child with
@@ -125,6 +136,151 @@ interface IndexedChildLines {
 	 */
 	readonly partWidths?: Int32Array;
 	readonly staleCount?: number;
+	joinLines(): readonly string[];
+	anchorAt(row: number): IndexedChildLinesAnchor | undefined;
+	rowOf(anchor: IndexedChildLinesAnchor): number | undefined;
+}
+
+/**
+ * Count visible characters whose count is preserved across width changes:
+ * strips ANSI/OSC sequences and skips spaces and box-drawing/block characters.
+ * Mirrors Pi 1.11+ ChildLines resize-anchor text counting.
+ */
+function countAnchorText(line: string): number {
+	const plain = line.includes("\x1b") ? stripTerminalSequences(line) : line;
+	let count = 0;
+	for (let i = 0; i < plain.length; i++) {
+		const code = plain.charCodeAt(i);
+		if (code > 0x20 && code !== 0xa0 && (code < 0x2500 || code > 0x259f)) {
+			count++;
+		}
+	}
+	return count;
+}
+
+/**
+ * Snapshot nested Container layouts at render time so an older IndexedChildLines
+ * (held as ScrollView.contentLines before a resize) retains its exact child offsets
+ * even after nested containers re-render at the new width.
+ */
+function snapshotNestedLayouts(
+	children: readonly Component[],
+	parts: readonly (readonly string[])[],
+): readonly (IndexedChildLines | undefined)[] | undefined {
+	let nestedLayouts: Array<IndexedChildLines | undefined> | undefined;
+	for (let i = 0; i < children.length; i++) {
+		const child = children[i]!;
+		if (child instanceof Container) {
+			const nested = containerLayoutMap.get(child);
+			if (nested && nested.height === parts[i]!.length) {
+				if (!nestedLayouts) nestedLayouts = new Array<IndexedChildLines | undefined>(children.length);
+				nestedLayouts[i] = nested;
+			}
+		}
+	}
+	return nestedLayouts;
+}
+
+function createIndexedChildLines(
+	width: number,
+	children: readonly Component[],
+	parts: readonly (readonly string[])[],
+	lines: string[],
+	offsets: readonly number[],
+	partWidths?: Int32Array,
+	staleCount = 0,
+): IndexedChildLines {
+	const height = offsets[children.length] ?? lines.length;
+	const nestedLayouts = snapshotNestedLayouts(children, parts);
+	const layout: IndexedChildLines = {
+		width,
+		children,
+		parts,
+		lines,
+		offsets,
+		height,
+		nestedLayouts,
+		partWidths,
+		staleCount,
+		joinLines() {
+			return layout.lines;
+		},
+		anchorAt(row: number): IndexedChildLinesAnchor | undefined {
+			const path: number[] = [];
+			let current: IndexedChildLines = layout;
+			let offset = row;
+			while (true) {
+				const n = current.children.length;
+				if (n === 0 || offset < 0 || offset >= current.height) return undefined;
+				const index = findChildIndexForRow(current.offsets, n, offset);
+				const start = current.offsets[index]!;
+				const end = current.offsets[index + 1]!;
+				if (offset < start || offset >= end) return undefined;
+				offset -= start;
+				path.push(index);
+				const child = current.children[index]!;
+				const part = current.parts[index]!;
+				const nested = current.nestedLayouts?.[index];
+				if (nested) {
+					current = nested;
+					continue;
+				}
+				let textBefore = 0;
+				for (let line = 0; line < offset; line++) {
+					textBefore += countAnchorText(part[line]!);
+				}
+				let place: IndexedChildLinesAnchor["place"] = { kind: "text" };
+				if (countAnchorText(part[offset]!) === 0) {
+					let blankRowsAbove = 0;
+					while (blankRowsAbove < offset && countAnchorText(part[offset - blankRowsAbove - 1]!) === 0) {
+						blankRowsAbove++;
+					}
+					place = { kind: "blank", blankRowsAbove };
+				}
+				return { path, component: child, textBefore, place };
+			}
+		},
+		rowOf(anchor: IndexedChildLinesAnchor): number | undefined {
+			let current: IndexedChildLines = layout;
+			let baseRow = 0;
+			for (let depth = 0; depth < anchor.path.length; depth++) {
+				const index = anchor.path[depth]!;
+				if (index < 0 || index >= current.children.length) return undefined;
+				baseRow += current.offsets[index]!;
+				const child = current.children[index]!;
+				const part = current.parts[index]!;
+				if (depth === anchor.path.length - 1) {
+					if (child !== anchor.component) return undefined;
+					let lineIdx = 0;
+					let count = 0;
+					if (anchor.place.kind === "text") {
+						while (lineIdx < part.length && count + countAnchorText(part[lineIdx]!) <= anchor.textBefore) {
+							count += countAnchorText(part[lineIdx]!);
+							lineIdx++;
+						}
+					} else {
+						while (lineIdx < part.length && count < anchor.textBefore) {
+							count += countAnchorText(part[lineIdx++]!);
+						}
+						for (
+							let blank = 0;
+							blank < anchor.place.blankRowsAbove && lineIdx + 1 < part.length;
+							blank++
+						) {
+							if (countAnchorText(part[lineIdx + 1]!) > 0) break;
+							lineIdx++;
+						}
+					}
+					return baseRow + Math.min(lineIdx, Math.max(0, part.length - 1));
+				}
+				const nested = current.nestedLayouts?.[index];
+				if (!nested) return undefined;
+				current = nested;
+			}
+			return undefined;
+		},
+	};
+	return layout;
 }
 
 interface ViewportRenderWindow {
@@ -281,15 +437,15 @@ function scheduleIdleHydration(requestRender?: () => void, scrollView?: any): vo
 					}
 					offsets[i + 1] = writeIdx;
 				}
-				const updated: IndexedChildLines = {
+				const updated = createIndexedChildLines(
 					width,
-					children: prev.children,
+					prev.children,
 					parts,
 					lines,
 					offsets,
-					partWidths: staleCount > 0 ? partWidths : undefined,
+					staleCount > 0 ? partWidths : undefined,
 					staleCount,
-				};
+				);
 				containerLayoutMap.set(container, updated);
 				(container as any).childLines = updated;
 			}
@@ -304,6 +460,11 @@ function scheduleIdleHydration(requestRender?: () => void, scrollView?: any): vo
 		// never shift what the user is currently reading.
 		if (scrollAnchorDelta !== 0 && sv && !sv.isFollowingEnd) {
 			sv.currentScrollTop = Math.max(0, sv.currentScrollTop + scrollAnchorDelta);
+			// If ScrollView doesn't hold a sticky resizeAnchor, its cached contentLines now
+			// predates this background scroll shift; clear it until the next render refreshes it.
+			if (!sv.resizeAnchor) {
+				sv.contentLines = undefined;
+			}
 		}
 
 		if (staleContainers.size > 0) {
@@ -492,12 +653,14 @@ export function renderChildLinesOptimized(
 		}
 
 		// Compensate scrollTop immediately if materialized overscan children strictly above
-		// the viewport top changed height, keeping the user's reading position anchored.
-		if (anchorDeltaAbove !== 0 && viewportWindow.scrollView && !viewportWindow.followingEnd) {
-			viewportWindow.scrollView.currentScrollTop = Math.max(
-				0,
-				viewportWindow.scrollView.currentScrollTop + anchorDeltaAbove,
-			);
+		// the viewport top changed height — EXCEPT when Pi 1.11+ ScrollView.updateLayout()
+		// is about to perform exact ChildLines width-change anchoring (doing both would shift
+		// currentScrollTop before previousContent.anchorAt(scrollTop) runs).
+		const sv = viewportWindow.scrollView;
+		const nativeScrollViewWillAnchor =
+			widthChanged && Boolean(sv?.contentLines) && sv.contentLines.width !== width;
+		if (anchorDeltaAbove !== 0 && sv && !viewportWindow.followingEnd && !nativeScrollViewWillAnchor) {
+			sv.currentScrollTop = Math.max(0, sv.currentScrollTop + anchorDeltaAbove);
 		}
 
 		// Compute offsets & lines with prefix reuse whenever possible.
@@ -564,15 +727,15 @@ export function renderChildLinesOptimized(
 			}
 		}
 
-		return {
+		return createIndexedChildLines(
 			width,
-			children: children.slice(),
+			children.slice(),
 			parts,
 			lines,
 			offsets,
-			partWidths: staleCount > 0 ? partWidths : undefined,
+			staleCount > 0 ? partWidths : undefined,
 			staleCount,
-		};
+		);
 	}
 
 	// Standard (non-virtualized) Phase 1 path with prefix reuse.
@@ -638,7 +801,7 @@ export function renderChildLinesOptimized(
 		staleContainers.delete(ownerContainer);
 	}
 
-	return { width, children: children.slice(), parts, lines, offsets, staleCount: 0 };
+	return createIndexedChildLines(width, children.slice(), parts, lines, offsets, undefined, 0);
 }
 
 function patchContainer(): void {

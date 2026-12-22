@@ -412,4 +412,52 @@ describe("tui-turbo-core correctness & perf", () => {
 		turbo.tui.stop();
 		midApp.tui.stop();
 	});
+
+	it("ScrollView resize anchoring matches stock Pi 1.11+ ChildLines on flat & nested containers", () => {
+		const run = (withTurbo: boolean) => {
+			if (withTurbo) installTuiTurbo();
+			else uninstallTuiTurbo();
+
+			const chat = new Container();
+			for (let i = 0; i < 40; i++) {
+				chat.addChild(
+					new Text(
+						`Message ${i}: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu`,
+						0,
+						0,
+					),
+				);
+			}
+			const doc = new Container();
+			doc.addChild(new Text("Header line", 0, 0));
+			doc.addChild(chat);
+
+			const sv = new ScrollView(doc, { follow: "end", primary: true });
+			const lines80 = doc.render(80);
+			sv.updateLayout(lines80.length, 10, () => {});
+			sv.scrollTo(21); // Message 20 at width 80
+			const lines80b = doc.render(80);
+			sv.updateLayout(lines80b.length, 10, () => {});
+			const top80 = lines80b[sv.scrollTop];
+
+			// Narrow to 35 cols — ScrollView must shift scrollTop to keep the same text at the top
+			const lines35 = doc.render(35);
+			sv.updateLayout(lines35.length, 10, () => {});
+			const scrollTop35 = sv.scrollTop;
+			const top35 = lines35[scrollTop35];
+
+			// Widen back to 80 cols — must return to the original row via sticky resizeAnchor
+			const lines80c = doc.render(80);
+			sv.updateLayout(lines80c.length, 10, () => {});
+			const scrollTopBack = sv.scrollTop;
+			const topBack = lines80c[scrollTopBack];
+
+			return { top80, scrollTop35, top35, scrollTopBack, topBack };
+		};
+
+		const stock = run(false);
+		const turbo = run(true);
+		assert.ok(stock.scrollTop35 > 21, `expected stock to shift scrollTop on narrow resize, got ${stock.scrollTop35}`);
+		assert.deepStrictEqual(turbo, stock);
+	});
 });

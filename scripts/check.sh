@@ -3,11 +3,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_DIR="$(pwd)"
 
-# Find Pi's installed release node_modules so @earendil-works/pi-* and typebox resolve cleanly
+# Find Pi's active release node_modules so @earendil-works/pi-* and typebox resolve cleanly
 PI_NODE_MODULES=""
-for candidate in \
-  "${HOME}/.pi/agent/install/current/node_modules" \
-  "${HOME}/.pi/agent/install/releases/"*/node_modules; do
+PI_INSTALL_DIR="${PI_MANAGED_INSTALL_ROOT:-${HOME}/.pi/agent/install}"
+PI_CANDIDATES=()
+if [[ -f "$PI_INSTALL_DIR/current-version" ]]; then
+  PI_CUR_VER="$(tr -d '[:space:]' < "$PI_INSTALL_DIR/current-version")"
+  if [[ -n "$PI_CUR_VER" ]]; then
+    PI_CANDIDATES+=("$PI_INSTALL_DIR/releases/$PI_CUR_VER/node_modules")
+  fi
+fi
+PI_CANDIDATES+=("$PI_INSTALL_DIR/current/node_modules")
+if [[ -d "$PI_INSTALL_DIR/releases" ]]; then
+  while IFS= read -r ver; do
+    [[ -n "$ver" ]] && PI_CANDIDATES+=("$PI_INSTALL_DIR/releases/$ver/node_modules")
+  done < <(ls -1 "$PI_INSTALL_DIR/releases" 2>/dev/null | sort -V -r)
+fi
+for candidate in "${PI_CANDIDATES[@]+${PI_CANDIDATES[@]}}"; do
   if [[ -d "$candidate/@earendil-works/pi-coding-agent" ]]; then
     PI_NODE_MODULES="$candidate"
     break
@@ -97,18 +109,24 @@ if [[ "$TESTS_ONLY" -eq 0 ]]; then
     console.log("All " + count + " extensions imported cleanly.");
   '
 
-  # 3. Manifest parity check (every extensions/*.ts is in package.json pi.extensions)
+  # 3. Manifest parity check (every tracked extensions/*.ts is in package.json pi.extensions)
   run "Manifest Parity" node --input-type=module -e '
-    import { readdirSync, readFileSync } from "node:fs";
+    import { execFileSync } from "node:child_process";
+    import { existsSync, readdirSync, readFileSync } from "node:fs";
     const pkg = JSON.parse(readFileSync("package.json", "utf8"));
     const listed = new Set(pkg.pi.extensions.map((p) => p.replace(/^\.\/extensions\//, "")));
-    const onDisk = new Set(readdirSync("extensions").filter((f) => f.endsWith(".ts")));
+    let tracked = null;
+    try {
+      const out = execFileSync("git", ["ls-files", "extensions/*.ts"], { encoding: "utf8" }).trim();
+      tracked = new Set(out ? out.split(/\r?\n/).map((p) => p.replace(/^extensions\//, "")) : []);
+    } catch {}
+    const onDisk = tracked ?? new Set(readdirSync("extensions").filter((f) => f.endsWith(".ts")));
     const missingFromPkg = [...onDisk].filter((f) => !listed.has(f));
-    const missingFromDisk = [...listed].filter((f) => !onDisk.has(f));
+    const missingFromDisk = [...listed].filter((f) => !existsSync("extensions/" + f));
     if (missingFromPkg.length || missingFromDisk.length) {
       throw new Error(JSON.stringify({ missingFromPkg, missingFromDisk }));
     }
-    console.log("Manifest parity OK (" + onDisk.size + " extensions).");
+    console.log("Manifest parity OK (" + listed.size + " extensions).");
   '
 
   # 4. Syntax/transpile check across all TS files
