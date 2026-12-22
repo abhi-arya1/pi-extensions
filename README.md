@@ -23,6 +23,7 @@ Portable Pi coding agent environment — custom extensions, theme, config templa
 │   ├── session-basics.ts    # Linux Rex OSC52 clipboard, NUL-byte bash guard, on-demand find_skills, 1-line <codemode> signature condensing
 │   ├── codex-recovery.ts    # Auto-recovers Pi 1.10 Codex WebSocket fallback after cooldown
 │   ├── fast.ts              # /fast priority service-tier toggle for GPT-6.3 Astra
+│   ├── rename.ts            # /rename alias for Pi's built-in /name command
 │   ├── optchat-session.ts   # Per-session OptChat profiles, right-aligned compact footer stats, native compaction events
 │   ├── optchat-viewer.ts    # Read-only OptChat memory timeline overlay (click footer `mem` or `/mem`)
 │   ├── meter.ts             # Read-only session_state tool & /meter command (context, cost, cache, OptChat stats)
