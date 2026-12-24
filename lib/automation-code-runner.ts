@@ -193,6 +193,12 @@ const MCP_TOOLS_CACHE_TTL_MS = 5 * 60_000;
 let mcpToolsCache: McpCacheEntry | null = null;
 const mcpSessionIds = new Map<string, string>();
 
+/** @internal Exposed for unit tests only. */
+export function _resetMcpStateForTests(): void {
+	mcpToolsCache = null;
+	mcpSessionIds.clear();
+}
+
 function getPiAgentDir(): string {
 	return process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
@@ -201,7 +207,11 @@ function readJsonFile<T>(filePath: string): T | null {
 	return readJsonSafe<T>(filePath);
 }
 
-async function getAccessTokenForServer(serverName: string, serverUrl: string): Promise<string | null> {
+async function getAccessTokenForServer(
+	serverName: string,
+	serverUrl: string,
+	forceRefresh = false,
+): Promise<string | null> {
 	const authPath = join(getPiAgentDir(), "mcp-auth.json");
 	const authMap = readJsonFile<Record<string, McpAuthEntry>>(authPath);
 	if (!authMap) return null;
@@ -211,7 +221,7 @@ async function getAccessTokenForServer(serverName: string, serverUrl: string): P
 
 	const now = Date.now();
 	const expiresAt = entry.tokensExpireAt ?? 0;
-	if (!expiresAt || expiresAt - now > 60_000) {
+	if (!forceRefresh && (!expiresAt || expiresAt - now > 60_000)) {
 		return entry.tokens.access_token;
 	}
 
@@ -262,15 +272,21 @@ async function getAccessTokenForServer(serverName: string, serverUrl: string): P
 	return entry.tokens.access_token;
 }
 
-async function mcpJsonRpc(
+function isExpiredSessionFailure(status: number, bodyText: string): boolean {
+	if (status === 404) return true;
+	return /unknown or expired mcp-session-id|session.*(not found|expired|invalid)/i.test(bodyText);
+}
+
+export async function mcpJsonRpc(
 	serverName: string,
 	serverUrl: string,
 	extraHeaders: Record<string, string> | undefined,
 	method: string,
 	params: unknown,
 	signal?: AbortSignal,
+	retryState: { sessionRetried?: boolean; authRetried?: boolean } = {},
 ): Promise<unknown> {
-	const token = await getAccessTokenForServer(serverName, serverUrl);
+	const token = await getAccessTokenForServer(serverName, serverUrl, Boolean(retryState.authRetried));
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
 		Accept: "application/json, text/event-stream",
@@ -278,7 +294,7 @@ async function mcpJsonRpc(
 		...(extraHeaders ?? {}),
 	};
 	if (token) headers.Authorization = `Bearer ${token}`;
-	const sid = mcpSessionIds.get(serverName);
+	const sid = method === "initialize" ? undefined : mcpSessionIds.get(serverName);
 	if (sid) headers["Mcp-Session-Id"] = sid;
 
 	const reqBody = JSON.stringify({
@@ -300,6 +316,26 @@ async function mcpJsonRpc(
 
 	if (!resp.ok) {
 		const text = await resp.text().catch(() => "");
+		// Recover transparently from expired/evicted MCP sessions (e.g. HTTP 404 after server restart/TTL).
+		if (sid && !retryState.sessionRetried && isExpiredSessionFailure(resp.status, text)) {
+			mcpSessionIds.delete(serverName);
+			await ensureMcpInitialized(serverName, serverUrl, extraHeaders, signal);
+			return mcpJsonRpc(serverName, serverUrl, extraHeaders, method, params, signal, {
+				...retryState,
+				sessionRetried: true,
+			});
+		}
+		// Recover transparently from a revoked/expired OAuth token (HTTP 401) by forcing a token refresh.
+		if (resp.status === 401 && !retryState.authRetried) {
+			mcpSessionIds.delete(serverName);
+			if (method !== "initialize") {
+				await ensureMcpInitialized(serverName, serverUrl, extraHeaders, signal);
+			}
+			return mcpJsonRpc(serverName, serverUrl, extraHeaders, method, params, signal, {
+				...retryState,
+				authRetried: true,
+			});
+		}
 		throw new Error(`MCP ${serverName} ${method} HTTP ${resp.status}: ${text.slice(0, 300)}`);
 	}
 
@@ -355,7 +391,7 @@ async function ensureMcpInitialized(
 	);
 }
 
-async function discoverMcpTools(signal?: AbortSignal): Promise<DiscoveredMcpTool[]> {
+export async function discoverMcpTools(signal?: AbortSignal): Promise<DiscoveredMcpTool[]> {
 	if (mcpToolsCache && Date.now() - mcpToolsCache.fetchedAt < MCP_TOOLS_CACHE_TTL_MS) {
 		return mcpToolsCache.tools;
 	}
@@ -363,6 +399,7 @@ async function discoverMcpTools(signal?: AbortSignal): Promise<DiscoveredMcpTool
 	const config = readJsonFile<{ mcpServers?: Record<string, McpServerConfig> }>(mcpPath);
 	const servers = config?.mcpServers ?? {};
 	const discovered: DiscoveredMcpTool[] = [];
+	let hadDiscoveryError = false;
 
 	for (const [serverName, cfg] of Object.entries(servers)) {
 		if (!cfg?.url || cfg.enabled === false) continue;
@@ -383,11 +420,16 @@ async function discoverMcpTools(signal?: AbortSignal): Promise<DiscoveredMcpTool
 				});
 			}
 		} catch {
-			// Skip unreachable MCP server without failing the whole run
+			// Drop any cached session ID for the failed server so the next attempt re-initializes cleanly.
+			mcpSessionIds.delete(serverName);
+			hadDiscoveryError = true;
 		}
 	}
 
-	mcpToolsCache = { fetchedAt: Date.now(), tools: discovered };
+	// Only cache when discovery succeeded cleanly; never poison the cache with an empty/partial result.
+	if (!hadDiscoveryError) {
+		mcpToolsCache = { fetchedAt: Date.now(), tools: discovered };
+	}
 	return discovered;
 }
 
