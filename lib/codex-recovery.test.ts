@@ -67,9 +67,10 @@ test('blocked handshakes keep HTTP for a minute, then back off independently per
   assert.deepEqual(f.resets, ['one', 'two', 'one']);
 });
 
-test('supported Pi versions include 1.10.0 and 1.11.0', () => {
+test('supported Pi versions include 1.10.0, 1.11.0, and 1.12.0', () => {
   assert.ok(SUPPORTED_VERSIONS.has('1.10.0'));
   assert.ok(SUPPORTED_VERSIONS.has('1.11.0'));
+  assert.ok(SUPPORTED_VERSIONS.has('1.12.0'));
 });
 
 test('skip other providers, missing IDs and unsupported Pi builds', () => {
